@@ -84,7 +84,7 @@ struct Frame {
 inline constexpr std::array kPresets{
     NVSDK_NGX_DLSS_Hint_Render_Preset_Default, NVSDK_NGX_DLSS_Hint_Render_Preset_J,
     NVSDK_NGX_DLSS_Hint_Render_Preset_K, NVSDK_NGX_DLSS_Hint_Render_Preset_L,
-    NVSDK_NGX_DLSS_Hint_Render_Preset_M,
+    NVSDK_NGX_DLSS_Hint_Render_Preset_M, NVSDK_NGX_DLSS_Hint_Render_Preset_F,
 };
 
 inline bool IsUpscale(Extent render, Extent history) {

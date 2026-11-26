@@ -15,7 +15,7 @@ An NVIDIA GeForce RTX GPU is required.
 
 ## Configuration
 
-- **NVIDIA model preset** offers NVIDIA default and presets J, K, L, and M. Changing the preset applies in-game and resets temporal history.
+- **NVIDIA model preset** offers NVIDIA default and presets J, K, L, M, and legacy F. Preset F is deprecated by NVIDIA; actual model selection depends on the loaded DLSS runtime. Changing the preset applies in-game and resets temporal history.
 - **Sharpening** applies live. The range is 0–100%, and 0% disables it.
 - **Trace jitter** enables diagnostic logging in stock TAA and unfiltered modes after a restart. The automatic mode always verifies jitter.
 

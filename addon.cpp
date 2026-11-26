@@ -208,7 +208,7 @@ void DrawSettings(effect_runtime*) {
     }
     ImGui::SetItemTooltip("Restart the game to change mode. Automatic uses the render and history sizes to choose DLAA or DLSS.");
 
-    constexpr const char* presets[]{"NVIDIA default", "Preset J", "Preset K", "Preset L", "Preset M"};
+    constexpr const char* presets[]{"NVIDIA default", "Preset J", "Preset K", "Preset L", "Preset M", "Preset F (legacy)"};
     static_assert(std::size(presets) == dirt5::kPresets.size());
     int preset = preset_index.load(std::memory_order_relaxed);
     if (ImGui::Combo("NVIDIA model preset", &preset, presets, static_cast<int>(std::size(presets)))) {
