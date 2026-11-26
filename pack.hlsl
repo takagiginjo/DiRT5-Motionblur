@@ -59,6 +59,7 @@ float SceneryFootprint(float2 uv, float4 weights) {
 
 float SampleWeight(float2 uv, int2 renderSize, float id, float centerDepth, bool upscaled, bool scenery) {
     const int2 pixel = min(int2(uv * renderSize), renderSize - 1);
+    float coverage = 1.0;
     if (upscaled) {
         // Check the render-resolution footprint beneath the reconstructed color.
         uint width, height;
@@ -70,10 +71,18 @@ float SampleWeight(float2 uv, int2 renderSize, float id, float centerDepth, bool
                                      fraction.x * (1.0 - fraction.y), (1.0 - fraction.x) * (1.0 - fraction.y));
         [branch]
         if (scenery) {
-            if (SceneryFootprint(motionUV, weights) > 0.0001) return MovingSilhouette;
+            const float movingCoverage = SceneryFootprint(motionUV, weights);
+            if (movingCoverage > 0.5) return MovingSilhouette;
+            coverage = saturate(1.0 - movingCoverage);
         } else {
             const float4 ids = TaggedMotion.GatherAlpha(LinearClamp, motionUV);
-            if (dot(float4(ids != id), weights) > 0.0001) return 0.0;
+            const float mismatch = dot(float4(ids != id), weights);
+            // Stock unlabelled geometry can contain thin alpha-tested edges.
+            // Keep exact protection for individually tagged moving instances.
+            if (id == 1.0) {
+                if (mismatch > 0.5) return 0.0;
+                coverage = saturate(1.0 - mismatch);
+            } else if (mismatch > 0.0001) return 0.0;
         }
     } else {
         const float4 candidate = TaggedMotion.Load(int3(pixel + int2(RenderOrigin), 0));
@@ -85,9 +94,9 @@ float SampleWeight(float2 uv, int2 renderSize, float id, float centerDepth, bool
     if (scenery) {
         // Nearby scenery can share a streak through foliage and prop edges.
         // Fade across larger depth changes to keep distant sky and foreground apart.
-        return 1.0 - smoothstep(0.04, 0.50, abs(depth - centerDepth) / max(max(depth, centerDepth), 0.0001));
+        return coverage * (1.0 - smoothstep(0.04, 0.50, abs(depth - centerDepth) / max(max(depth, centerDepth), 0.0001)));
     }
-    return saturate(1.0 - abs(depth - centerDepth) / max(0.0001, centerDepth * 0.12));
+    return coverage * saturate(1.0 - abs(depth - centerDepth) / max(0.0001, centerDepth * 0.12));
 }
 
 struct WheelSpin {
@@ -190,8 +199,8 @@ float3 BlurScene(float2 uv, int2 renderSize, float3 centerColor, bool upscaled) 
     const float spanScale = limitedSpan / span;
     direction *= spanScale;
     const float jitter = frac(dot(floor(uv * float2(HistoryWidth, HistoryHeight)), float2(0.7548777, 0.5698403)));
-    const int baseTaps = limitedSpan > 14.0 ? 9 : 5;
-    const int taps = max(baseTaps, min(33, 1 + 2 * int(ceil(limitedSpan / 7.0))));
+    const int baseTaps = limitedSpan > 14.0 ? 17 : 9;
+    const int taps = max(baseTaps, min(65, 1 + 2 * int(ceil(limitedSpan / 3.0))));
     const float stepSize = 1.0 / (taps - 1);
     float3 difference = 0.0;
     int silhouetteRejects = 0;

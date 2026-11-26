@@ -58,3 +58,6 @@ Codex was used in this project to create the addon.
 ## Intensity modification
 
 The live Motion blur intensity slider (0–400%, default 100%) multiplies the selected shutter exposure. Off remains off. The original one-frame clamp remains in place. The new Motion blur length slider (25–400%, default 100%) scales the shader soft rolloff for scenery and moving surfaces together. Longer spans use additional taps (up to 33) to reduce undersampling; default tap counts remain unchanged. Length is saved as MotionBlurLength. Higher settings may increase GPU cost or expose artifacts. The value is saved as MotionBlurIntensity in the existing DIRT5_DLAA settings section. This is an unofficial source modification, not a tested binary.
+
+## HQ experimental revision
+Increases adaptive sampling to 9-65 taps, with roughly 1.5 reference pixel spacing before the cap. Mixed upscaled scenery and stock unlabelled geometry footprints now permit up to 50% mismatched coverage with a proportional weight. Tagged moving instances retain strict rejection. This may reduce sharp thin geometry and stepping, but may introduce edge bleeding. Missing or incorrect motion vectors are not fixed. Test DLAA and DLSS separately. Windows compilation and runtime are unverified.
