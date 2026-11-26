@@ -65,3 +65,6 @@ Increases adaptive sampling to 9-65 taps, with roughly 1.5 reference pixel spaci
 
 ## Experimental hybrid coverage patch
 Based on the HQ + Preset F build. The pack shader adds a depth-consistent 3x3 static-neighbour check and camera-only reprojection for unlabelled pixels with invalid or very short projected motion. It also conservatively renormalizes accepted samples on unlabelled scenery. Tagged moving objects and wheel paths retain their previous treatment. This does not change NGX inputs, shader bindings, root signatures, or C++ code. It cannot recover geometry composited after the captured scene or pixels with unusable depth. Existing VRS toggle workaround remains unchanged. Experimental: Windows/DXC compilation and in-game validation are required.
+
+## Experimental crowd coverage
+Based on the Hybrid build. Tagged non-wheel dynamic pixels with native motion closely matching camera-only reprojection receive a smoothly increased soft rolloff and modest accepted-tap renormalization. Same-ID/depth rejection and wheel handling are unchanged. This is a heuristic, not semantic crowd identification; some vehicles can also qualify. Windows build and runtime are untested. Keep the Hybrid binary for rollback.

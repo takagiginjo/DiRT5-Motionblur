@@ -239,7 +239,25 @@ float3 BlurScene(float2 uv, int2 renderSize, float3 centerColor, bool upscaled) 
 
     if (upscaled && !scenery && SampleWeight(uv, renderSize, id, centerDepth, true, false) == 0.0) return centerColor;
     // Keep taps close enough to avoid skipping over spokes or thin scenery.
-    const float rolloff = (!scenery && abs(id) >= 2.0 ? 5.0 : 14.0) * clamp(BlurLength, 0.25, 4.0);
+    // Experimental: a tagged non-wheel instance whose screen motion closely
+    // follows camera-only motion may be a trackside animated prop or spectator.
+    // Do not change its native velocity, ID tests or depth rejection.
+    float cameraAgreement = 0.0;
+    if (!wheel && !scenery && abs(id) >= 2.0) {
+        bool cameraValid;
+        const float2 cameraDirection = ExposureDirection(current, currentNdc, renderUV,
+            inverseZ, float3(0.0, 0.0, 0.0), cameraValid);
+        const float2 cameraPixels = cameraDirection * referenceSize;
+        const float2 nativePixels = direction * referenceSize;
+        const float cameraSpan = length(cameraPixels);
+        if (cameraValid && cameraSpan >= 4.0 && isfinite(cameraSpan)) {
+            const float ratio = span / cameraSpan;
+            const float alignment = dot(nativePixels, cameraPixels) / max(span * cameraSpan, 1e-6);
+            cameraAgreement = smoothstep(0.75, 0.90, ratio) *
+                (1.0 - smoothstep(1.10, 1.30, ratio)) * smoothstep(0.95, 0.99, alignment);
+        }
+    }
+    const float rolloff = (!scenery && abs(id) >= 2.0 ? lerp(5.0, 14.0, cameraAgreement) : 14.0) * clamp(BlurLength, 0.25, 4.0);
     const float extra = max(0.0, span - rolloff);
     const float limitedSpan = min(span, rolloff) + rolloff * extra / (rolloff + extra);
     const float spanScale = limitedSpan / span;
@@ -278,7 +296,11 @@ float3 BlurScene(float2 uv, int2 renderSize, float3 centerColor, bool upscaled) 
     // denominator. Leave moving objects and wheel weighting untouched.
     const float normalization = scenery && unlabelled ?
         max(max(2.0, originalNormalization * 0.5), acceptedWeight) : originalNormalization;
-    return centerColor + difference / normalization;
+    // Reweight accepted same-ID/depth taps only, and only modestly for
+    // camera-following tagged objects. Preserve the wheel path exactly.
+    const float finalNormalization = lerp(normalization,
+        max(max(2.0, normalization * 0.65), acceptedWeight), cameraAgreement);
+    return centerColor + difference / finalNormalization;
 }
 
 [numthreads(16, 8, 1)]
