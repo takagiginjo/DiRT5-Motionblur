@@ -1329,9 +1329,9 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon, HMODULE reshade_m
     int intensity = 100;
     reshade::get_config_value(nullptr, kSettingsSection, "MotionBlurIntensity", intensity);
     motion_blur_intensity.store(std::clamp(intensity, 0, 400), std::memory_order_relaxed);
-    int length = 100;
-    reshade::get_config_value(nullptr, kSettingsSection, "MotionBlurLength", length);
-    motion_blur_length.store(std::clamp(length, 25, 400), std::memory_order_relaxed);
+    int blur_length = 100;
+    reshade::get_config_value(nullptr, kSettingsSection, "MotionBlurLength", blur_length);
+    motion_blur_length.store(std::clamp(blur_length, 25, 400), std::memory_order_relaxed);
     if (enable_dlaa) {
         const auto status = MH_Initialize();
         if (status != MH_OK) {
