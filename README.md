@@ -61,3 +61,7 @@ The live Motion blur intensity slider (0–400%, default 100%) multiplies the se
 
 ## HQ experimental revision
 Increases adaptive sampling to 9-65 taps, with roughly 1.5 reference pixel spacing before the cap. Mixed upscaled scenery and stock unlabelled geometry footprints now permit up to 50% mismatched coverage with a proportional weight. Tagged moving instances retain strict rejection. This may reduce sharp thin geometry and stepping, but may introduce edge bleeding. Missing or incorrect motion vectors are not fixed. Test DLAA and DLSS separately. Windows compilation and runtime are unverified.
+
+
+## Experimental hybrid coverage patch
+Based on the HQ + Preset F build. The pack shader adds a depth-consistent 3x3 static-neighbour check and camera-only reprojection for unlabelled pixels with invalid or very short projected motion. It also conservatively renormalizes accepted samples on unlabelled scenery. Tagged moving objects and wheel paths retain their previous treatment. This does not change NGX inputs, shader bindings, root signatures, or C++ code. It cannot recover geometry composited after the captured scene or pixels with unusable depth. Existing VRS toggle workaround remains unchanged. Experimental: Windows/DXC compilation and in-game validation are required.

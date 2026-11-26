@@ -156,6 +156,45 @@ float2 SpinUV(float3 current, float2 currentNdc, WheelSpin spin, float angle) {
     const float3 clip = current + ProjectCurrentOffset(offset);
     return (clip.xy / clip.z - currentNdc) * float2(0.5, -0.5);
 }
+// Recover camera motion for unlabelled geometry only when nearby scenery
+// supports it. Never replace velocities on individually tagged instances.
+float2 ExposureDirection(float3 current, float2 currentNdc, float2 uv,
+                         float inverseZ, float3 displacement, out bool valid) {
+    const float3 previous = PreviousClip(uv, inverseZ, displacement).xyw;
+    const float3 exposed = lerp(current, previous, BlurScale);
+    valid = exposed.z > 0.0 && all(isfinite(exposed));
+    if (!valid) return float2(0.0, 0.0);
+    const float2 exposedNdc = exposed.xy / exposed.z;
+    const float2 edgeScale = abs(1.1 - abs(currentNdc)) /
+        max(abs(abs(exposedNdc) - abs(currentNdc)), 1e-6);
+    const float edge = saturate(min(edgeScale.x, edgeScale.y));
+    const float3 endpoint = lerp(current, exposed, edge);
+    const float2 direction = (endpoint.xy / endpoint.z - currentNdc) * float2(0.5, -0.5);
+    valid = all(isfinite(direction));
+    return valid ? direction : float2(0.0, 0.0);
+}
+
+bool NearbyScenerySupportsCamera(int2 center, int2 renderSize, float inverseZ) {
+    int support = 0;
+    [unroll]
+    for (int y = -1; y <= 1; ++y) {
+        [unroll]
+        for (int x = -1; x <= 1; ++x) {
+            if (x == 0 && y == 0) continue;
+            const int2 p = center + int2(x, y);
+            if (any(p < 0) || any(p >= renderSize)) continue;
+            const float z = InverseViewZ(SceneDepth.Load(int3(p, 0)));
+            if (!(z < 0.0) || !isfinite(z)) continue;
+            // Compare inverse view depth rather than raw device depth.
+            if (abs(z - inverseZ) > 0.15 * max(abs(z), abs(inverseZ))) continue;
+            const float4 m = TaggedMotion.Load(int3(p + int2(RenderOrigin), 0));
+            if (abs(m.w) >= 2.0 || !all(isfinite(m))) continue;
+            if (dot(m.xyz, m.xyz) <= SceneryMotionSquared) ++support;
+        }
+    }
+    return support >= 2;
+}
+
 float3 BlurScene(float2 uv, int2 renderSize, float3 centerColor, bool upscaled) {
     const int2 center = min(int2(uv * renderSize), renderSize - 1);
     const float centerDepth = SceneDepth.Load(int3(center, 0));
@@ -169,25 +208,32 @@ float3 BlurScene(float2 uv, int2 renderSize, float3 centerColor, bool upscaled) 
     const float id = motion.w;
     const WheelSpin spin = FindWheelSpin(id, CameraOrigin.xyz + ViewOffset(renderUV, inverseZ), motion.xyz);
     const bool wheel = spin.angle != 0.0;
-    const bool scenery = !wheel && dot(motion.xyz, motion.xyz) <= SceneryMotionSquared;
+    bool scenery = !wheel && dot(motion.xyz, motion.xyz) <= SceneryMotionSquared;
+    const bool unlabelled = id == 0.0 || id == 1.0;
+    const float2 referenceSize = float2(1080.0 * renderSize.x / renderSize.y, 1080.0);
     const float exposureAngle = BlurScale * spin.angle;
     float2 direction;
     [branch]
     if (wheel) {
         direction = SpinUV(current, currentNdc, spin, exposureAngle);
     } else {
-        const float3 previous = PreviousClip(renderUV, inverseZ, motion.xyz).xyw;
-        // Apply the shutter to homogeneous clip positions before dividing by W.
-        const float3 exposed = lerp(current, previous, BlurScale);
-        if (!(exposed.z > 0.0) || !all(isfinite(exposed))) return centerColor;
-        const float2 exposedNdc = exposed.xy / exposed.z;
-        const float2 edgeScale = abs(1.1 - abs(currentNdc)) /
-            max(abs(abs(exposedNdc) - abs(currentNdc)), 1e-6);
-        const float edge = saturate(min(edgeScale.x, edgeScale.y));
-        const float3 endpoint = lerp(current, exposed, edge);
-        direction = (endpoint.xy / endpoint.z - currentNdc) * float2(0.5, -0.5);
+        bool nativeValid;
+        direction = ExposureDirection(current, currentNdc, renderUV, inverseZ, motion.xyz, nativeValid);
+        // Most static pixels already receive camera reprojection. Repair only
+        // invalid or suspiciously short motion on unlabelled pixels.
+        if (unlabelled && (!nativeValid || length(direction * referenceSize) < 1.0)) {
+            bool cameraValid;
+            const float2 cameraDirection = ExposureDirection(current, currentNdc, renderUV,
+                inverseZ, float3(0.0, 0.0, 0.0), cameraValid);
+            if (cameraValid && length(cameraDirection * referenceSize) >= 2.0 &&
+                NearbyScenerySupportsCamera(center, renderSize, inverseZ)) {
+                direction = cameraDirection;
+                scenery = true;
+                nativeValid = true;
+            }
+        }
+        if (!nativeValid) return centerColor;
     }
-    const float2 referenceSize = float2(1080.0 * renderSize.x / renderSize.y, 1080.0);
     const float span = length(direction * referenceSize);
     if (!isfinite(span) || span < 1.0) return centerColor;
 
@@ -204,6 +250,7 @@ float3 BlurScene(float2 uv, int2 renderSize, float3 centerColor, bool upscaled) 
     const float stepSize = 1.0 / (taps - 1);
     float3 difference = 0.0;
     int silhouetteRejects = 0;
+    float acceptedWeight = 0.0;
     [loop]
     for (int tap = 0; tap < taps; ++tap) {
         const float offset = float(tap) * stepSize - (0.75 + jitter) * 0.25;
@@ -220,11 +267,17 @@ float3 BlurScene(float2 uv, int2 renderSize, float3 centerColor, bool upscaled) 
             const float3 sampleColor = upscaled ? DlssOutput.SampleLevel(LinearClamp, tapUV, 0.0).rgb :
                 DlssOutput.Load(int3(min(int2(tapUV * renderSize), renderSize - 1), 0)).rgb;
             difference += (sampleColor - centerColor) * weight;
+            acceptedWeight += weight;
         }
     }
     // Keep the road blurred up to moving silhouettes. Depth and viewport
     // rejections still retain the center color, with a floor for sparse taps.
-    const float normalization = silhouetteRejects > 0 ? max(2.0, taps - silhouetteRejects + 1.0 / 32.0) : taps;
+    const float originalNormalization = silhouetteRejects > 0 ? max(2.0, taps - silhouetteRejects + 1.0 / 32.0) : taps;
+    // On thin scenery, rejected taps used to contribute the sharp center
+    // color. Renormalize conservatively, retaining at least half the old
+    // denominator. Leave moving objects and wheel weighting untouched.
+    const float normalization = scenery && unlabelled ?
+        max(max(2.0, originalNormalization * 0.5), acceptedWeight) : originalNormalization;
     return centerColor + difference / normalization;
 }
 
