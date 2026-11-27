@@ -270,7 +270,7 @@ void LoadSettings(const std::wstring& directory) {
 
 void DrawSettings(effect_runtime*) {
     constexpr const char* modes[]{"Stock TAA", "DLAA / DLSS (automatic)", "Unfiltered RGB (diagnostic)"};
-    ImGui::TextUnformatted("DIRT 5 DLSS - Fix 6 - Queue State / Surface IDs");
+    ImGui::TextUnformatted("DIRT 5 DLSS - Fix 7 - Read Transitions / Coverage");
     if (ImGui::Checkbox("Native sharpening (restart required)", &native_sharpen_pending)) {
         reshade::set_config_value(nullptr, kSettingsSection, "NativeSharpening", native_sharpen_pending);
     }
@@ -565,7 +565,16 @@ bool PreservedAfterTaa(const ListData& list, resource input, size_t first) {
     if (list.incomplete_transitions || first > list.native_transitions.size()) return false;
     for (size_t i = first; i < list.native_transitions.size(); ++i) {
         const auto& transition = list.native_transitions[i];
-        if (!transition.image.handle || transition.image == input) return false;
+        if (!transition.image.handle) return false;
+        if (transition.image != input) continue;
+        // A completed transition between read-only states does not write pixels.
+        // Still require independent entry-state proof before the deferred copy.
+        constexpr unsigned reads = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_COPY_SOURCE;
+        const auto before = static_cast<unsigned>(transition.native_before);
+        const auto after = static_cast<unsigned>(transition.native_after);
+        if (!transition.whole_resource || transition.flags != D3D12_RESOURCE_BARRIER_FLAG_NONE ||
+            !before || !after || (before & ~reads) || (after & ~reads)) return false;
     }
     return true;
 }
