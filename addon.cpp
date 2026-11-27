@@ -141,6 +141,29 @@ bool pass_through = false;
 bool trace_jitter = false;
 bool enable_dlaa = false;
 std::atomic_int sharpening{0};
+bool shader_dump_active = false;
+bool shader_dump_pending = false;
+std::mutex shader_dump_mutex;
+std::unordered_set<uint64_t> shader_dump_seen;
+std::wstring shader_dump_dir;
+
+void DumpShader(const shader_desc& shader, bool pixel) {
+    if (!shader_dump_active || !shader.code || !shader.code_size || shader.code_size > 32u * 1024u * 1024u) return;
+    const auto crc = renodx::utils::hash::ComputeCRC32(static_cast<const uint8_t*>(shader.code), shader.code_size);
+    const uint64_t key = (static_cast<uint64_t>(pixel) << 32) | crc;
+    const std::scoped_lock lock(shader_dump_mutex);
+    if (shader_dump_seen.contains(key)) return;
+    wchar_t name[80]{};
+    std::swprintf(name, std::size(name), L"%ls_%08X_%zu.cso", pixel ? L"ps" : L"cs", static_cast<unsigned>(crc), shader.code_size);
+    const auto path = shader_dump_dir + L"\\" + name;
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    const bool ok = WriteFile(file, shader.code, static_cast<DWORD>(shader.code_size), &written, nullptr) != FALSE && written == shader.code_size;
+    CloseHandle(file);
+    if (!ok) { DeleteFileW(path.c_str()); return; }
+    shader_dump_seen.insert(key);
+}
 std::atomic_uint motion_view_range{0};
 std::atomic_int motion_blur{0};
 std::atomic_int motion_blur_intensity{100};
@@ -202,7 +225,11 @@ void LoadSettings(const std::wstring& directory) {
 
 void DrawSettings(effect_runtime*) {
     constexpr const char* modes[]{"Stock TAA", "DLAA / DLSS (automatic)", "Unfiltered RGB (diagnostic)"};
-    ImGui::TextUnformatted("DIRT 5 DLSS v1.14 Intensity + Length");
+    ImGui::TextUnformatted("DIRT 5 DLSS - CAS Probe 1");
+    if (ImGui::Checkbox("Dump native PS/CS (restart required)", &shader_dump_pending)) {
+        reshade::set_config_value(nullptr, kSettingsSection, "DumpNativeShaders", shader_dump_pending);
+    }
+    ImGui::TextUnformatted(shader_dump_active ? "Shader dump active" : "Shader dump inactive");
     if (ImGui::Combo("Anti-aliasing", &pending_settings.mode, modes, static_cast<int>(std::size(modes)))) {
         reshade::set_config_value(nullptr, kSettingsSection, "Mode", pending_settings.mode);
     }
@@ -907,6 +934,13 @@ bool CreatePipeline(device* dev, pipeline_layout layout, uint32_t count, const p
 
 void InitPipeline(device* dev, pipeline_layout, uint32_t count,
                   const pipeline_subobject* objects, pipeline pso) {
+    if (shader_dump_active) {
+        for (uint32_t i = 0; i < count; ++i) {
+            const bool pixel = objects[i].type == pipeline_subobject_type::pixel_shader;
+            if ((!pixel && objects[i].type != pipeline_subobject_type::compute_shader) || objects[i].count != 1 || !objects[i].data) continue;
+            DumpShader(*static_cast<const shader_desc*>(objects[i].data), pixel);
+        }
+    }
     auto* data = Data<DeviceData>(dev);
     if (!data) return;
     for (uint32_t i = 0; i < count; ++i) {
@@ -1322,6 +1356,14 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon, HMODULE reshade_m
         }
     }
     LoadSettings(dirt5::addon_directory);
+    reshade::get_config_value(nullptr, kSettingsSection, "DumpNativeShaders", shader_dump_pending);
+    shader_dump_active = false;
+    shader_dump_seen.clear();
+    if (shader_dump_pending && !dirt5::addon_directory.empty()) {
+        shader_dump_dir = dirt5::addon_directory + L"\\Dirt5-CAS-Dump";
+        shader_dump_active = CreateDirectoryW(shader_dump_dir.c_str(), nullptr) != FALSE || GetLastError() == ERROR_ALREADY_EXISTS;
+        reshade::log::message(reshade::log::level::info, shader_dump_active ? "[Dirt5DLAA] CAS Probe 1: dumping PS/CS bytecode." : "[Dirt5DLAA] CAS Probe 1: dump directory creation failed.");
+    }
     motion_view_range.store(0, std::memory_order_relaxed);
     int exposure = 0;
     reshade::get_config_value(nullptr, kSettingsSection, "MotionBlur", exposure);
