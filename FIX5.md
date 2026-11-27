@@ -1,0 +1,6 @@
+# Fix 5 — deferred motion / crowd experiment
+Based on Fix 4. If no motion transition is visible in the TAA command list, stage color as usual and retain the motion source. Only copy motion at the subsequent composite submission when the first observed transition for that resource explicitly proves entry in NON_PIXEL_SHADER_RESOURCE, no earlier alias is seen, TAA preserves motion, and submission serials are consecutive. Otherwise fall back. This does not infer states from recording order or implement a global resource state tracker; it may still fail if no qualifying composite transition exists. Existing successful path unchanged.
+
+Crowd experiment: increase permitted blur span and accepted-sample contribution for camera-agreeing tagged non-wheel objects only. This is a blur adjustment, not a material sharpening bypass. Four crowd-related shaders were located by CrowdCharacterShaderData in the existing disassembly (1DE39441, 76A18792, B359FEE1, B4224DF0); separate sharpening is not confirmed. Existing native sharpening patches remain.
+
+Test cold start at 100% without settings changes, then usual settings workaround. Send ReShade.log. Look for Deferred motion copy verified at composite submission or deferred motion: composite entry state unverified. Compare crowd blur to Fix 4 at same scale/intensity. Windows compile and runtime untested.
