@@ -57,7 +57,7 @@ float SceneryFootprint(float2 uv, float4 weights) {
     return dot(float4(!(x * x + y * y + z * z <= SceneryMotionSquared)), weights);
 }
 
-float SampleWeight(float2 uv, int2 renderSize, float id, float centerDepth, bool upscaled, bool scenery) {
+float SampleWeight(float2 uv, int2 renderSize, float id, float centerDepth, bool upscaled, bool scenery, bool protectLayers) {
     const int2 pixel = min(int2(uv * renderSize), renderSize - 1);
     float coverage = 1.0;
     if (upscaled) {
@@ -91,6 +91,14 @@ float SampleWeight(float2 uv, int2 renderSize, float id, float centerDepth, bool
     }
 
     const float depth = SceneDepth.Load(int3(pixel, 0));
+    if (protectLayers) {
+        const float a = InverseViewZ(centerDepth);
+        const float b = InverseViewZ(depth);
+        if (!(a < 0.0 && b < 0.0) || !isfinite(a) || !isfinite(b)) return 0.0;
+        const float separation = abs(a - b) / max(max(abs(a), abs(b)), 1e-6);
+        // Prevent a fence or window mesh from gathering distant scenery.
+        coverage *= 1.0 - smoothstep(0.08, 0.28, separation);
+    }
     if (scenery) {
         // Nearby scenery can share a streak through foliage and prop edges.
         // Fade across larger depth changes to keep distant sky and foreground apart.
@@ -237,7 +245,7 @@ float3 BlurScene(float2 uv, int2 renderSize, float3 centerColor, bool upscaled) 
     const float span = length(direction * referenceSize);
     if (!isfinite(span) || span < 1.0) return centerColor;
 
-    if (upscaled && !scenery && SampleWeight(uv, renderSize, id, centerDepth, true, false) == 0.0) return centerColor;
+    if (upscaled && !scenery && SampleWeight(uv, renderSize, id, centerDepth, true, false, !wheel && unlabelled) == 0.0) return centerColor;
     // Keep taps close enough to avoid skipping over spokes or thin scenery.
     // Experimental: a tagged non-wheel instance whose screen motion closely
     // follows camera-only motion may be a trackside animated prop or spectator.
@@ -279,7 +287,7 @@ float3 BlurScene(float2 uv, int2 renderSize, float3 centerColor, bool upscaled) 
             if (!all(isfinite(tapUV))) continue;
         }
         if (any(tapUV < 0.0) || any(tapUV >= 1.0)) continue;
-        const float weight = SampleWeight(tapUV, renderSize, id, centerDepth, upscaled, scenery);
+        const float weight = SampleWeight(tapUV, renderSize, id, centerDepth, upscaled, scenery, !wheel && unlabelled);
         silhouetteRejects += weight == MovingSilhouette;
         if (weight > 0.0) {
             const float3 sampleColor = upscaled ? DlssOutput.SampleLevel(LinearClamp, tapUV, 0.0).rgb :
@@ -300,7 +308,11 @@ float3 BlurScene(float2 uv, int2 renderSize, float3 centerColor, bool upscaled) 
     // camera-following tagged objects. Preserve the wheel path exactly.
     const float finalNormalization = lerp(normalization,
         max(max(2.0, normalization * 0.65), acceptedWeight), cameraAgreement);
-    return centerColor + difference / finalNormalization;
+    // Unlabelled thin geometry can reject most taps. Use surviving samples
+    // more effectively, but retain a floor to avoid isolated noisy streaks.
+    const float thinNormalization = !wheel && unlabelled ?
+        min(finalNormalization, max(max(3.0, originalNormalization * 0.60), acceptedWeight)) : finalNormalization;
+    return centerColor + difference / thinNormalization;
 }
 
 [numthreads(16, 8, 1)]
