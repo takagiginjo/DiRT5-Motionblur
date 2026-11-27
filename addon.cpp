@@ -93,6 +93,7 @@ struct ReadyFrame {
     dirt5::Rect render, history;
     int preset = 0;
     bool instances_readable = false;
+    bool deferred_motion_preserved = false;
 };
 struct QueueTrace {
     std::unordered_map<uint64_t, std::unordered_map<uint64_t, UploadSnapshot>> uploads;
@@ -263,7 +264,7 @@ void LoadSettings(const std::wstring& directory) {
 
 void DrawSettings(effect_runtime*) {
     constexpr const char* modes[]{"Stock TAA", "DLAA / DLSS (automatic)", "Unfiltered RGB (diagnostic)"};
-    ImGui::TextUnformatted("DIRT 5 DLSS - Fix 4 - Activation / Thin Geometry");
+    ImGui::TextUnformatted("DIRT 5 DLSS - Fix 5 - Deferred Motion / Crowd");
     if (ImGui::Checkbox("Native sharpening (restart required)", &native_sharpen_pending)) {
         reshade::set_config_value(nullptr, kSettingsSection, "NativeSharpening", native_sharpen_pending);
     }
@@ -358,6 +359,8 @@ struct PendingSubmission {
     resource final_history{};
     std::vector<resource> final_depth;
     bool taa = false;
+    std::vector<Transition> transitions;
+    bool complete_transitions = false;
 };
 thread_local std::vector<PendingSubmission> pending;
 std::mutex hook_mutex;
@@ -563,6 +566,8 @@ void TraceSubmission(command_queue* queue, command_list* cmd) {
     PendingSubmission submission{
         reinterpret_cast<ID3D12CommandQueue*>(static_cast<uintptr_t>(queue->get_native())),
         reinterpret_cast<ID3D12CommandList*>(static_cast<uintptr_t>(cmd->get_native())), data, queue};
+    submission.transitions = list->native_transitions;
+    submission.complete_transitions = !list->incomplete_transitions;
     // Keep copies by submission order. Recording runs on several worker threads.
     for (const auto& entry : list->trace_commands) {
         if (const auto* copy = std::get_if<ConstantCopy>(&entry)) {
@@ -609,6 +614,10 @@ void TraceSubmission(command_queue* queue, command_list* cmd) {
                         submission.ready.history = batch->batch.history;
                         const resource depth{reinterpret_cast<uintptr_t>(taa.frame->depth.Get())};
                         submission.ready.depth_readable = PreservedAfterTaa(*list, depth, taa.transition_count);
+                        if (taa.frame->deferred_motion) {
+                            const resource motion{reinterpret_cast<uintptr_t>(taa.frame->deferred_motion.Get())};
+                            submission.ready.deferred_motion_preserved = PreservedAfterTaa(*list, motion, taa.transition_count);
+                        }
                         if (taa.frame->instances) {
                             const resource instances{reinterpret_cast<uintptr_t>(taa.frame->instances.Get())};
                             submission.ready.instances_readable = PreservedAfterTaa(*list, instances, taa.transition_count);
@@ -730,6 +739,24 @@ void STDMETHODCALLTYPE ExecuteHook(ID3D12CommandQueue* queue, UINT count, ID3D12
             const bool preceding_taa_depth = ready.depth_readable && ready.submission_serial && serial == ready.submission_serial + 1;
             if (!composite_depth && !preceding_taa_depth) failure = "depth state";
             recovered_depth = !composite_depth && preceding_taa_depth;
+        }
+        if (!failure && ready.frame->deferred_motion) {
+            const resource motion{reinterpret_cast<uintptr_t>(ready.frame->deferred_motion.Get())};
+            bool proof = false;
+            if (entry.complete_transitions && ready.deferred_motion_preserved &&
+                ready.submission_serial && serial == ready.submission_serial + 1) {
+                for (const auto& t : entry.transitions) {
+                    if (!t.image.handle) break;
+                    if (t.image != motion) continue;
+                    proof = t.whole_resource && t.flags == D3D12_RESOURCE_BARRIER_FLAG_NONE &&
+                        t.before == resource_usage::shader_resource_non_pixel;
+                    break;
+                }
+            }
+            if (!proof) failure = "deferred motion: composite entry state unverified";
+            else if (trace.evaluated < 10 || trace.evaluated % 600 == 0)
+                reshade::log::message(reshade::log::level::info,
+                    "[Dirt5DLAA] Deferred motion copy verified at composite submission.");
         }
         if (!failure) {
             ready.preset = preset_index.load(std::memory_order_relaxed);
@@ -1204,8 +1231,16 @@ std::shared_ptr<dirt5::Frame> StageFrame(DeviceData& data, const ListData& list,
         // Preserve the previously tested path when the trace is incomplete.
         motion_ready = old_motion_match;
     }
-    if (!motion_ready) return reject("motion transition (list history)");
-    if (!old_motion_match && (data.matches <= 10 || data.matches % 600 == 0 ||
+    // If motion is absent entirely, defer the copy until a later submission
+    // explicitly proves the source state. Never defer a known incompatible state.
+    bool defer_motion = !motion_ready && !list.incomplete_transitions;
+    if (defer_motion) {
+        for (const auto& t : list.native_transitions) {
+            if (!t.image.handle || t.image == motion.image) { defer_motion = false; break; }
+        }
+    }
+    if (!motion_ready && !defer_motion) return reject("motion transition (list history)");
+    if (motion_ready && !old_motion_match && (data.matches <= 10 || data.matches % 600 == 0 ||
         std::strcmp(probe_stage_reason.load(), "OK") != 0)) {
         reshade::log::message(reshade::log::level::info,
             "[Dirt5DLAA] Motion state recovered from command-list history.");
@@ -1269,8 +1304,13 @@ std::shared_ptr<dirt5::Frame> StageFrame(DeviceData& data, const ListData& list,
         }
     }
     dirt5::CopyInput(native, Native<ID3D12Resource>(color.image), frame->staging->color.Get());
-    dirt5::CopyInput(native, Native<ID3D12Resource>(motion.image), frame->staging->motion.Get());
-    probe_stage_reason.store("OK");
+    if (defer_motion) {
+        frame->deferred_motion = Native<ID3D12Resource>(motion.image);
+        probe_stage_reason.store("motion copy deferred to composite");
+    } else {
+        dirt5::CopyInput(native, Native<ID3D12Resource>(motion.image), frame->staging->motion.Get());
+        probe_stage_reason.store("OK");
+    }
     return frame;
 }
 
