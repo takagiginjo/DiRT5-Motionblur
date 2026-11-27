@@ -265,7 +265,7 @@ float3 BlurScene(float2 uv, int2 renderSize, float3 centerColor, bool upscaled) 
                 (1.0 - smoothstep(1.10, 1.30, ratio)) * smoothstep(0.95, 0.99, alignment);
         }
     }
-    const float rolloff = (!scenery && abs(id) >= 2.0 ? lerp(5.0, 14.0, cameraAgreement) : 14.0) * clamp(BlurLength, 0.25, 4.0);
+    const float rolloff = (!scenery && abs(id) >= 2.0 ? lerp(5.0, 20.0, cameraAgreement) : 14.0) * clamp(BlurLength, 0.25, 4.0);
     const float extra = max(0.0, span - rolloff);
     const float limitedSpan = min(span, rolloff) + rolloff * extra / (rolloff + extra);
     const float spanScale = limitedSpan / span;
@@ -307,7 +307,7 @@ float3 BlurScene(float2 uv, int2 renderSize, float3 centerColor, bool upscaled) 
     // Reweight accepted same-ID/depth taps only, and only modestly for
     // camera-following tagged objects. Preserve the wheel path exactly.
     const float finalNormalization = lerp(normalization,
-        max(max(2.0, normalization * 0.65), acceptedWeight), cameraAgreement);
+        max(max(3.0, normalization * 0.45), acceptedWeight), cameraAgreement);
     // Unlabelled thin geometry can reject most taps. Use surviving samples
     // more effectively, but retain a floor to avoid isolated noisy streaks.
     const float thinNormalization = !wheel && unlabelled ?
