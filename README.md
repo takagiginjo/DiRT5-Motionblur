@@ -1,5 +1,8 @@
 # DIRT 5 DLSS
 
+> **Status: Stable — tested in-game by the maintainer.** Use the tested build; development snapshots and experimental revisions may require separate validation.
+
+
 A ReShade add-on for replacing the game's TAA with NVIDIA DLSS/DLAA, based on RenoDX.
 
 An option for enabling a port of the motion blur shader from Driveclub during gameplay is also available.
