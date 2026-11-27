@@ -77,6 +77,7 @@ struct Frame {
     std::shared_ptr<Staging> staging;
     ComPtr<ID3D12Resource> depth, history, batch, view;
     ComPtr<ID3D12Resource> deferred_motion;
+    D3D12_RESOURCE_STATES deferred_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     UINT64 batch_offset = 0, view_offset = 0;
     ComPtr<ID3D12Resource> instances;
     UINT instance_count = 0;
@@ -98,8 +99,8 @@ struct FeatureSize {
     bool operator==(const FeatureSize&) const = default;
 };
 
-inline void CopyInput(ID3D12GraphicsCommandList* list, ID3D12Resource* source, ID3D12Resource* dest) {
-    auto barrier = Transition(source, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+inline void CopyInput(ID3D12GraphicsCommandList* list, ID3D12Resource* source, ID3D12Resource* dest, D3D12_RESOURCE_STATES source_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) {
+    auto barrier = Transition(source, source_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
     list->ResourceBarrier(1, &barrier);
     list->CopyResource(dest, source);
     std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
@@ -192,7 +193,7 @@ public:
         auto* list = slot.list.Get();
         auto* staged_color = frame->staging->color.Get();
         auto* staged_motion = frame->staging->motion.Get();
-        if (frame->deferred_motion) CopyInput(list, frame->deferred_motion.Get(), staged_motion);
+        if (frame->deferred_motion) CopyInput(list, frame->deferred_motion.Get(), staged_motion, frame->deferred_state);
         constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         constexpr auto write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         D3D12_RESOURCE_BARRIER to_read[]{
