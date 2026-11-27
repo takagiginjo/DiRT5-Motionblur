@@ -137,6 +137,17 @@ struct __declspec(uuid("44C798D7-523C-4C7D-BAB9-2307F91738B1")) ListData {
     bool incomplete_transitions = false;
 };
 
+// Probe status: last observed composite outcome, not the requested mode.
+std::atomic<int> probe_status{0}; // 0 = off, 1 = DLAA, 2 = DLSS
+std::atomic<ULONGLONG> probe_last_success{0};
+std::atomic<unsigned> probe_successes{0}, probe_fallbacks{0};
+std::atomic<const char*> probe_reason{"Waiting for first composite"};
+std::atomic<const char*> probe_stage_reason{"Waiting for first TAA dispatch"};
+void ProbeOff(const char* reason) {
+    probe_reason.store(reason);
+    probe_status.store(0);
+    ++probe_fallbacks;
+}
 bool pass_through = false;
 bool trace_jitter = false;
 bool enable_dlaa = false;
@@ -225,7 +236,15 @@ void LoadSettings(const std::wstring& directory) {
 
 void DrawSettings(effect_runtime*) {
     constexpr const char* modes[]{"Stock TAA", "DLAA / DLSS (automatic)", "Unfiltered RGB (diagnostic)"};
-    ImGui::TextUnformatted("DIRT 5 DLSS - CAS Probe 1");
+    ImGui::TextUnformatted("DIRT 5 DLSS - CAS Probe 2");
+    const int observed = probe_status.load();
+    const bool recent = observed != 0 && GetTickCount64() - probe_last_success.load() <= 1000;
+    ImGui::TextColored(recent ? ImVec4(0.3f, 0.9f, 0.4f, 1.0f) : ImVec4(1.0f, 0.45f, 0.3f, 1.0f),
+        "%s", recent ? (observed == 2 ? "DLSS: ON" : "DLAA: ON") : "DLSS / DLAA: OFF");
+    ImGui::Text("Submitted: %u | Fallbacks: %u", probe_successes.load(), probe_fallbacks.load());
+    ImGui::TextWrapped("Last composite: %s", probe_reason.load());
+    ImGui::TextWrapped("Last staging: %s", probe_stage_reason.load());
+    if (observed && !recent) ImGui::TextUnformatted("No successful submission in the last second.");
     if (ImGui::Checkbox("Dump native PS/CS (restart required)", &shader_dump_pending)) {
         reshade::set_config_value(nullptr, kSettingsSection, "DumpNativeShaders", shader_dump_pending);
     }
@@ -700,6 +719,10 @@ void STDMETHODCALLTYPE ExecuteHook(ID3D12CommandQueue* queue, UINT count, ID3D12
                                     ready.instances_readable && serial == ready.submission_serial + 1,
                                     static_cast<float>(motion_blur_length.load(std::memory_order_relaxed)) / 100.0f)) {
                 trace.last_evaluation = now;
+                probe_last_success.store(GetTickCount64());
+                probe_reason.store("NGX evaluation submitted");
+                probe_status.store(dirt5::IsUpscale(ready.render.size, ready.history.size) ? 2 : 1);
+                ++probe_successes;
                 ++trace.evaluated;
                 if (reset) ++trace.resets;
                 if (recovered_depth && ++trace.depth_recoveries <= 4) {
@@ -722,6 +745,7 @@ void STDMETHODCALLTYPE ExecuteHook(ID3D12CommandQueue* queue, UINT count, ID3D12
             }
         }
         if (failure) {
+            ProbeOff(failure);
             trace.reset = true;
             if (++trace.fallbacks <= 10) {
                 char line[180];
@@ -734,6 +758,7 @@ void STDMETHODCALLTYPE ExecuteHook(ID3D12CommandQueue* queue, UINT count, ID3D12
     original_execute(queue, count, lists);
     if (contains_taa) {
         if (trace.ready.frame) {
+            ProbeOff("no matching composite submission");
             trace.reset = true;
             if (++trace.fallbacks <= 10) {
                 reshade::log::message(reshade::log::level::info,
@@ -1097,19 +1122,35 @@ std::shared_ptr<dirt5::Frame> StageFrame(DeviceData& data, const ListData& list,
         }
         return false;
     };
-    if (!has_input_transition(color.image, resource_usage::unordered_access, D3D12_RESOURCE_BARRIER_FLAG_NONE) ||
-        !has_input_transition(motion.image, resource_usage::render_target, D3D12_RESOURCE_BARRIER_FLAG_END_ONLY) ||
-        depth.type != descriptor_type::texture_shader_resource_view || depth.view.format != format::r32_float_x8_uint ||
-        motion.type != descriptor_type::texture_shader_resource_view || motion.view.format != format::r16g16b16a16_float ||
-        !IsTexture(Native<ID3D12Resource>(depth.image), DXGI_FORMAT_R32G8X24_TYPELESS) ||
-        (Native<ID3D12Resource>(depth.image)->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0 ||
-        !IsTexture(Native<ID3D12Resource>(motion.image), DXGI_FORMAT_R16G16B16A16_FLOAT) ||
-        !data.generations.contains(batch.buffer.handle) || !data.generations.contains(view.buffer.handle) ||
-        ((batch.offset | view.offset) % D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT) != 0) return {};
+    auto reject = [&](const char* reason) -> std::shared_ptr<dirt5::Frame> {
+        const auto previous = probe_stage_reason.exchange(reason);
+        if (std::strcmp(previous, reason) != 0 || data.matches <= 10 || data.matches % 600 == 0) {
+            char line[256];
+            std::snprintf(line, sizeof(line), "[Dirt5DLAA] Stage reject #%u: %s; barriers=%u", data.matches, reason, list.barrier_count);
+            reshade::log::message(reshade::log::level::info, line);
+            for (const auto& t : list.native_transitions) {
+                if (t.image != color.image && t.image != motion.image && t.image != depth.image) continue;
+                std::snprintf(line, sizeof(line), "[Dirt5DLAA] input barrier %s before=%X after=%X flags=%u whole=%d",
+                    t.image == color.image ? "color" : t.image == motion.image ? "motion" : "depth",
+                    static_cast<unsigned>(t.before), static_cast<unsigned>(t.after), static_cast<unsigned>(t.flags), int(t.whole_resource));
+                reshade::log::message(reshade::log::level::info, line);
+            }
+        }
+        return {};
+    };
+    if (!has_input_transition(color.image, resource_usage::unordered_access, D3D12_RESOURCE_BARRIER_FLAG_NONE)) return reject("color transition");
+    if (!has_input_transition(motion.image, resource_usage::render_target, D3D12_RESOURCE_BARRIER_FLAG_END_ONLY)) return reject("motion transition");
+    if (depth.type != descriptor_type::texture_shader_resource_view || depth.view.format != format::r32_float_x8_uint) return reject("depth view format");
+    if (motion.type != descriptor_type::texture_shader_resource_view || motion.view.format != format::r16g16b16a16_float) return reject("motion view format");
+    if (!IsTexture(Native<ID3D12Resource>(depth.image), DXGI_FORMAT_R32G8X24_TYPELESS) ||
+        (Native<ID3D12Resource>(depth.image)->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0) return reject("depth texture");
+    if (!IsTexture(Native<ID3D12Resource>(motion.image), DXGI_FORMAT_R16G16B16A16_FLOAT)) return reject("motion texture");
+    if (!data.generations.contains(batch.buffer.handle) || !data.generations.contains(view.buffer.handle)) return reject("constant buffer generation");
+    if (((batch.offset | view.offset) % D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT) != 0) return reject("constant buffer alignment");
     if (data.dlaa_queue) {
         auto& trace = data.trace_queues.at(data.dlaa_queue);
         if (trace.renderer) {
-            if (trace.renderer->Disabled()) return {};
+            if (trace.renderer->Disabled()) return reject("renderer disabled");
             trace.renderer->Prune();
         }
     }
@@ -1125,16 +1166,16 @@ std::shared_ptr<dirt5::Frame> StageFrame(DeviceData& data, const ListData& list,
         }
     }
     if (!staging) {
-        if (data.staging_pool.size() >= 8) return {};
+        if (data.staging_pool.size() >= 8) return reject("staging pool full");
         dirt5::ComPtr<ID3D12Device> device;
-        if (FAILED(native->GetDevice(IID_PPV_ARGS(&device)))) return {};
+        if (FAILED(native->GetDevice(IID_PPV_ARGS(&device)))) return reject("GetDevice failed");
         staging = std::make_shared<dirt5::Staging>();
         staging->color_size = size;
         staging->motion_size = motion_size;
         constexpr auto copy = D3D12_RESOURCE_STATE_COPY_DEST;
         constexpr auto none = D3D12_RESOURCE_FLAG_NONE;
         if (!dirt5::Texture(device.Get(), DXGI_FORMAT_R11G11B10_FLOAT, copy, none, staging->color.GetAddressOf(), size) ||
-            !dirt5::Texture(device.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, copy, none, staging->motion.GetAddressOf(), motion_size)) return {};
+            !dirt5::Texture(device.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, copy, none, staging->motion.GetAddressOf(), motion_size)) return reject("staging allocation failed");
         data.staging_pool.push_back(staging);
     }
     auto frame = std::make_shared<dirt5::Frame>();
@@ -1159,6 +1200,7 @@ std::shared_ptr<dirt5::Frame> StageFrame(DeviceData& data, const ListData& list,
     }
     dirt5::CopyInput(native, Native<ID3D12Resource>(color.image), frame->staging->color.Get());
     dirt5::CopyInput(native, Native<ID3D12Resource>(motion.image), frame->staging->motion.Get());
+    probe_stage_reason.store("OK");
     return frame;
 }
 
@@ -1280,6 +1322,11 @@ bool Dispatch(command_list* cmd, uint32_t x, uint32_t y, uint32_t z) {
         list->trace_commands.emplace_back(TaaConstants{batch_binding, view.cbv, static_cast<uint32_t>(phase),
             std::move(frame), list->native_transitions.size(), x, y});
     }
+    if (enable_dlaa && !staged) {
+        if (guard) probe_stage_reason.store(guard);
+        else if (!batch_binding.buffer.handle || !view.cbv.buffer.handle) probe_stage_reason.store("missing constant buffer binding");
+        else if (!native_queue_hook_ready.load() || !native_barrier_hook_ready.load()) probe_stage_reason.store("native hook not ready");
+    }
     list->barrier_count = 0;
 
     if (data->reports < 10 || data->matches % 600 == 0) {
@@ -1362,7 +1409,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon, HMODULE reshade_m
     if (shader_dump_pending && !dirt5::addon_directory.empty()) {
         shader_dump_dir = dirt5::addon_directory + L"\\Dirt5-CAS-Dump";
         shader_dump_active = CreateDirectoryW(shader_dump_dir.c_str(), nullptr) != FALSE || GetLastError() == ERROR_ALREADY_EXISTS;
-        reshade::log::message(reshade::log::level::info, shader_dump_active ? "[Dirt5DLAA] CAS Probe 1: dumping PS/CS bytecode." : "[Dirt5DLAA] CAS Probe 1: dump directory creation failed.");
+        reshade::log::message(reshade::log::level::info, shader_dump_active ? "[Dirt5DLAA] CAS Probe 2: dumping PS/CS bytecode." : "[Dirt5DLAA] CAS Probe 1: dump directory creation failed.");
     }
     motion_view_range.store(0, std::memory_order_relaxed);
     int exposure = 0;
