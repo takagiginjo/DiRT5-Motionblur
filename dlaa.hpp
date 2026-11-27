@@ -76,6 +76,7 @@ inline constexpr UINT kInstanceStride = 136;
 struct Frame {
     std::shared_ptr<Staging> staging;
     ComPtr<ID3D12Resource> depth, history, batch, view;
+    ComPtr<ID3D12Resource> deferred_motion;
     UINT64 batch_offset = 0, view_offset = 0;
     ComPtr<ID3D12Resource> instances;
     UINT instance_count = 0;
@@ -191,6 +192,7 @@ public:
         auto* list = slot.list.Get();
         auto* staged_color = frame->staging->color.Get();
         auto* staged_motion = frame->staging->motion.Get();
+        if (frame->deferred_motion) CopyInput(list, frame->deferred_motion.Get(), staged_motion);
         constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         constexpr auto write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         D3D12_RESOURCE_BARRIER to_read[]{
