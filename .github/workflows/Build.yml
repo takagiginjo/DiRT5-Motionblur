@@ -2,7 +2,7 @@ name: Build DIRT 5 DLSS
 on:
   workflow_dispatch:
   push:
-    branches: [main, master, fix-7]
+    branches: [main, master, fix-8]
 jobs:
   build:
     runs-on: windows-2022
