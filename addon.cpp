@@ -263,7 +263,7 @@ void LoadSettings(const std::wstring& directory) {
 
 void DrawSettings(effect_runtime*) {
     constexpr const char* modes[]{"Stock TAA", "DLAA / DLSS (automatic)", "Unfiltered RGB (diagnostic)"};
-    ImGui::TextUnformatted("DIRT 5 DLSS - Native Sharpening Fix 3");
+    ImGui::TextUnformatted("DIRT 5 DLSS - Fix 4 - Activation / Thin Geometry");
     if (ImGui::Checkbox("Native sharpening (restart required)", &native_sharpen_pending)) {
         reshade::set_config_value(nullptr, kSettingsSection, "NativeSharpening", native_sharpen_pending);
     }
@@ -1184,7 +1184,32 @@ std::shared_ptr<dirt5::Frame> StageFrame(DeviceData& data, const ListData& list,
         return {};
     };
     if (!has_input_transition(color.image, resource_usage::unordered_access, D3D12_RESOURCE_BARRIER_FLAG_NONE)) return reject("color transition");
-    if (!has_input_transition(motion.image, resource_usage::render_target, D3D12_RESOURCE_BARRIER_FLAG_END_ONLY)) return reject("motion transition");
+    // CopyInput requires an exact NON_PIXEL_SHADER_RESOURCE state. Look at
+    // the last observed transition for motion in this recording, not only
+    // the last ResourceBarrier batch. Never infer a state across lists.
+    const bool old_motion_match = has_input_transition(motion.image,
+        resource_usage::render_target, D3D12_RESOURCE_BARRIER_FLAG_END_ONLY);
+    bool motion_ready = false;
+    if (!list.incomplete_transitions) {
+        for (auto it = list.native_transitions.rbegin(); it != list.native_transitions.rend(); ++it) {
+            if (!it->image.handle) break; // wildcard aliasing invalidates proof
+            if (it->image != motion.image) continue;
+            motion_ready = it->whole_resource &&
+                it->after == resource_usage::shader_resource_non_pixel &&
+                (it->flags == D3D12_RESOURCE_BARRIER_FLAG_NONE ||
+                 it->flags == D3D12_RESOURCE_BARRIER_FLAG_END_ONLY);
+            break; // newer transitions, aliases and pending splits take precedence
+        }
+    } else {
+        // Preserve the previously tested path when the trace is incomplete.
+        motion_ready = old_motion_match;
+    }
+    if (!motion_ready) return reject("motion transition (list history)");
+    if (!old_motion_match && (data.matches <= 10 || data.matches % 600 == 0 ||
+        std::strcmp(probe_stage_reason.load(), "OK") != 0)) {
+        reshade::log::message(reshade::log::level::info,
+            "[Dirt5DLAA] Motion state recovered from command-list history.");
+    }
     if (depth.type != descriptor_type::texture_shader_resource_view || depth.view.format != format::r32_float_x8_uint) return reject("depth view format");
     if (motion.type != descriptor_type::texture_shader_resource_view || motion.view.format != format::r16g16b16a16_float) return reject("motion view format");
     if (!IsTexture(Native<ID3D12Resource>(depth.image), DXGI_FORMAT_R32G8X24_TYPELESS) ||
