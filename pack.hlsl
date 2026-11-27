@@ -57,7 +57,7 @@ float SceneryFootprint(float2 uv, float4 weights) {
     return dot(float4(!(x * x + y * y + z * z <= SceneryMotionSquared)), weights);
 }
 
-float SampleWeight(float2 uv, int2 renderSize, float id, float centerDepth, bool upscaled, bool scenery, bool protectLayers) {
+float SampleWeight(float2 uv, int2 renderSize, float id, float centerDepth, bool upscaled, bool scenery, bool protectLayers, bool relaxed, float3 centerMotion) {
     const int2 pixel = min(int2(uv * renderSize), renderSize - 1);
     float coverage = 1.0;
     if (upscaled) {
@@ -70,7 +70,14 @@ float SampleWeight(float2 uv, int2 renderSize, float id, float centerDepth, bool
         const float4 weights = float4((1.0 - fraction.x) * fraction.y, fraction.x * fraction.y,
                                      fraction.x * (1.0 - fraction.y), (1.0 - fraction.x) * (1.0 - fraction.y));
         [branch]
-        if (scenery) {
+        if (relaxed) {
+            const float4 x = TaggedMotion.GatherRed(LinearClamp, motionUV) - centerMotion.x;
+            const float4 y = TaggedMotion.GatherGreen(LinearClamp, motionUV) - centerMotion.y;
+            const float4 z = TaggedMotion.GatherBlue(LinearClamp, motionUV) - centerMotion.z;
+            const float tolerance = max(0.035, length(centerMotion) * 0.25);
+            const float4 error = sqrt(x*x + y*y + z*z);
+            coverage = dot(1.0 - smoothstep(tolerance, tolerance * 3.0, error), weights);
+        } else if (scenery) {
             const float movingCoverage = SceneryFootprint(motionUV, weights);
             if (movingCoverage > 0.5) return MovingSilhouette;
             coverage = saturate(1.0 - movingCoverage);
@@ -86,8 +93,13 @@ float SampleWeight(float2 uv, int2 renderSize, float id, float centerDepth, bool
         }
     } else {
         const float4 candidate = TaggedMotion.Load(int3(pixel + int2(RenderOrigin), 0));
-        if (scenery && !(dot(candidate.xyz, candidate.xyz) <= SceneryMotionSquared)) return MovingSilhouette;
-        if (!scenery && candidate.w != id) return 0.0;
+        if (relaxed) {
+            const float tolerance = max(0.035, length(centerMotion) * 0.25);
+            coverage = 1.0 - smoothstep(tolerance, tolerance * 3.0, length(candidate.xyz - centerMotion));
+        } else {
+            if (scenery && !(dot(candidate.xyz, candidate.xyz) <= SceneryMotionSquared)) return MovingSilhouette;
+            if (!scenery && candidate.w != id) return 0.0;
+        }
     }
 
     const float depth = SceneDepth.Load(int3(pixel, 0));
@@ -245,7 +257,7 @@ float3 BlurScene(float2 uv, int2 renderSize, float3 centerColor, bool upscaled) 
     const float span = length(direction * referenceSize);
     if (!isfinite(span) || span < 1.0) return centerColor;
 
-    if (upscaled && !scenery && SampleWeight(uv, renderSize, id, centerDepth, true, false, !wheel && unlabelled) == 0.0) return centerColor;
+    // Defer the center footprint test until camera agreement has been classified.
     // Keep taps close enough to avoid skipping over spokes or thin scenery.
     // Experimental: a tagged non-wheel instance whose screen motion closely
     // follows camera-only motion may be a trackside animated prop or spectator.
@@ -265,6 +277,12 @@ float3 BlurScene(float2 uv, int2 renderSize, float3 centerColor, bool upscaled) 
                 (1.0 - smoothstep(1.10, 1.30, ratio)) * smoothstep(0.95, 0.99, alignment);
         }
     }
+    // Unlabelled moving fragments (including candidate debris) and strongly
+    // camera-following tagged props may share samples by velocity and depth,
+    // not by exact ID. Keep wheels and independently moving tagged cars strict.
+    const bool relaxed = !wheel && ((unlabelled && !scenery) || cameraAgreement > 0.85);
+    if (upscaled && !scenery && !relaxed &&
+        SampleWeight(uv, renderSize, id, centerDepth, true, false, !wheel && unlabelled, false, motion.xyz) == 0.0) return centerColor;
     const float rolloff = (!scenery && abs(id) >= 2.0 ? lerp(5.0, 20.0, cameraAgreement) : 14.0) * clamp(BlurLength, 0.25, 4.0);
     const float extra = max(0.0, span - rolloff);
     const float limitedSpan = min(span, rolloff) + rolloff * extra / (rolloff + extra);
@@ -287,7 +305,7 @@ float3 BlurScene(float2 uv, int2 renderSize, float3 centerColor, bool upscaled) 
             if (!all(isfinite(tapUV))) continue;
         }
         if (any(tapUV < 0.0) || any(tapUV >= 1.0)) continue;
-        const float weight = SampleWeight(tapUV, renderSize, id, centerDepth, upscaled, scenery, !wheel && unlabelled);
+        const float weight = SampleWeight(tapUV, renderSize, id, centerDepth, upscaled, scenery, (!wheel && unlabelled) || relaxed, relaxed, motion.xyz);
         silhouetteRejects += weight == MovingSilhouette;
         if (weight > 0.0) {
             const float3 sampleColor = upscaled ? DlssOutput.SampleLevel(LinearClamp, tapUV, 0.0).rgb :
@@ -312,7 +330,9 @@ float3 BlurScene(float2 uv, int2 renderSize, float3 centerColor, bool upscaled) 
     // more effectively, but retain a floor to avoid isolated noisy streaks.
     const float thinNormalization = !wheel && unlabelled ?
         min(finalNormalization, max(max(3.0, originalNormalization * 0.60), acceptedWeight)) : finalNormalization;
-    return centerColor + difference / thinNormalization;
+    const float coverageNormalization = relaxed ?
+        min(thinNormalization, max(max(3.0, originalNormalization * 0.45), acceptedWeight)) : thinNormalization;
+    return centerColor + difference / coverageNormalization;
 }
 
 [numthreads(16, 8, 1)]
