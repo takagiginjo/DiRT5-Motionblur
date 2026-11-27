@@ -189,7 +189,7 @@ public:
             disabled_ = true;
             return false;
         }
-        PopulateDescriptors(slot, *frame, instances_readable && blur_scale > 0.0f && !motion_view_range);
+        PopulateDescriptors(slot, *frame, instances_readable && blur_scale > 0.0f && (!motion_view_range || motion_view_range == 257));
         auto* list = slot.list.Get();
         auto* staged_color = frame->staging->color.Get();
         auto* staged_motion = frame->staging->motion.Get();
