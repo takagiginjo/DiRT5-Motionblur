@@ -328,6 +328,15 @@ void main(uint3 thread : SV_DispatchThreadID) {
         // Sample the active render rectangle. NGX can allocate a larger input texture.
         const uint2 source = min(uint2((float2(pixel) + 0.5) * (float2(renderSize) / historySize)),
                                  renderSize - 1);
+        if (MotionRange == 256) {
+            const float4 tag = TaggedMotion.Load(int3(source + RenderOrigin, 0));
+            if (!all(isfinite(tag))) HistoryColor[target] = float3(1, 0, 1);
+            else if (tag.w == 0.0) HistoryColor[target] = float3(0.08, 0.08, 0.08);
+            else if (tag.w == 1.0) HistoryColor[target] = float3(0.45, 0.22, 0.03);
+            else if (abs(tag.w) >= 2.0) HistoryColor[target] = 0.12 + 0.65 * frac(abs(tag.w) * float3(0.7548777, 0.5698403, 0.438579));
+            else HistoryColor[target] = float3(0.65, 0.0, 0.65);
+            return;
+        }
         const float2 motion = MotionPixels.Load(int3(source, 0)) / MotionRange;
         HistoryColor[target] = float3(0.18 + 0.16 * clamp(motion, -1.0, 1.0),
                                       0.18 + 0.32 * saturate(length(motion)));
