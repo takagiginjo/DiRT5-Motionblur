@@ -95,6 +95,7 @@ struct ReadyFrame {
     bool instances_readable = false;
     bool deferred_motion_preserved = false;
 };
+struct StateProof { uint64_t generation = 0; D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON; ID3D12CommandQueue* owner = nullptr; };
 struct QueueTrace {
     std::unordered_map<uint64_t, std::unordered_map<uint64_t, UploadSnapshot>> uploads;
     unsigned matches = 0;
@@ -108,6 +109,8 @@ struct __declspec(uuid("0BBF4C4A-891B-4F45-98CC-0F78BC13C5CB")) DeviceData {
     std::recursive_mutex mutex;
     std::unordered_map<uint64_t, std::vector<Slot>> heaps;
     std::unordered_map<uint64_t, uint64_t> generations;
+    std::unordered_map<uint64_t, StateProof> motion_states;
+    std::unordered_set<uint64_t> foreign_motion;
     std::unordered_map<uint64_t, Layout> layouts;
     std::unordered_set<uint64_t> taa_pipelines;
     std::unordered_set<uint64_t> composite_pipelines;
@@ -124,6 +127,7 @@ struct Transition {
     resource_usage after{};
     D3D12_RESOURCE_BARRIER_FLAGS flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
     bool whole_resource = false;
+    D3D12_RESOURCE_STATES native_before = D3D12_RESOURCE_STATE_COMMON, native_after = D3D12_RESOURCE_STATE_COMMON;
 };
 struct __declspec(uuid("44C798D7-523C-4C7D-BAB9-2307F91738B1")) ListData {
     pipeline_layout layout{};
@@ -143,6 +147,7 @@ struct __declspec(uuid("44C798D7-523C-4C7D-BAB9-2307F91738B1")) ListData {
 };
 
 // Probe status: last observed composite outcome, not the requested mode.
+std::atomic_bool probe_blur{false};
 std::atomic<int> probe_status{0}; // 0 = off, 1 = DLAA, 2 = DLSS
 std::atomic<ULONGLONG> probe_last_success{0};
 std::atomic<unsigned> probe_successes{0}, probe_fallbacks{0};
@@ -151,6 +156,7 @@ std::atomic<const char*> probe_stage_reason{"Waiting for first TAA dispatch"};
 void ProbeOff(const char* reason) {
     probe_reason.store(reason);
     probe_status.store(0);
+    probe_blur.store(false);
     ++probe_fallbacks;
 }
 // Startup-only PSO substitution: no write to game constant buffers.
@@ -264,7 +270,7 @@ void LoadSettings(const std::wstring& directory) {
 
 void DrawSettings(effect_runtime*) {
     constexpr const char* modes[]{"Stock TAA", "DLAA / DLSS (automatic)", "Unfiltered RGB (diagnostic)"};
-    ImGui::TextUnformatted("DIRT 5 DLSS - Fix 5 - Deferred Motion / Crowd");
+    ImGui::TextUnformatted("DIRT 5 DLSS - Fix 6 - Queue State / Surface IDs");
     if (ImGui::Checkbox("Native sharpening (restart required)", &native_sharpen_pending)) {
         reshade::set_config_value(nullptr, kSettingsSection, "NativeSharpening", native_sharpen_pending);
     }
@@ -275,6 +281,7 @@ void DrawSettings(effect_runtime*) {
     const bool recent = observed != 0 && GetTickCount64() - probe_last_success.load() <= 1000;
     ImGui::TextColored(recent ? ImVec4(0.3f, 0.9f, 0.4f, 1.0f) : ImVec4(1.0f, 0.45f, 0.3f, 1.0f),
         "%s", recent ? (observed == 2 ? "DLSS: ON" : "DLAA: ON") : "DLSS / DLAA: OFF");
+    ImGui::Text("Custom blur: %s", recent && probe_blur.load() ? "submitted" : "OFF / bypassed");
     ImGui::Text("Submitted: %u | Fallbacks: %u", probe_successes.load(), probe_fallbacks.load());
     ImGui::TextWrapped("Last composite: %s", probe_reason.load());
     ImGui::TextWrapped("Last staging: %s", probe_stage_reason.load());
@@ -327,8 +334,11 @@ void DrawSettings(effect_runtime*) {
     ImGui::SetItemTooltip("Scales the soft blur span limit. 100%% = original. Higher values may cost GPU time or reveal artifacts.");
 
     static int motion_range = 16;
-    bool show_motion = motion_view_range.load(std::memory_order_relaxed) != 0;
+    static bool show_ids = false;
+    if (ImGui::Checkbox("Show surface IDs", &show_ids)) motion_view_range.store(show_ids ? 256u : 0u);
+    bool show_motion = motion_view_range.load(std::memory_order_relaxed) != 0 && !show_ids;
     if (ImGui::Checkbox("Show DLSS motion vectors", &show_motion)) {
+        show_ids = false;
         motion_view_range.store(show_motion ? static_cast<unsigned>(motion_range) : 0, std::memory_order_relaxed);
     }
     ImGui::SetItemTooltip("Replaces the scene with the vectors supplied to NGX while automatic DLAA / DLSS is active.");
@@ -367,6 +377,7 @@ std::mutex hook_mutex;
 struct SubmissionOrder {
     std::recursive_mutex mutex;
     uint64_t serial = 0;
+    bool lost_trace = false;
 };
 std::mutex submission_orders_mutex;
 std::unordered_map<ID3D12CommandQueue*, std::shared_ptr<SubmissionOrder>> submission_orders;
@@ -465,6 +476,8 @@ void DestroyResource(device* dev, resource image) {
     if (auto* data = Data<DeviceData>(dev)) {
         const std::scoped_lock lock(data->mutex);
         data->generations.erase(image.handle);
+        data->motion_states.erase(image.handle);
+        data->foreign_motion.erase(image.handle);
         for (auto& [queue, trace] : data->trace_queues) trace.uploads.erase(image.handle);
     }
 }
@@ -559,9 +572,23 @@ bool PreservedAfterTaa(const ListData& list, resource input, size_t first) {
 
 void TraceSubmission(command_queue* queue, command_list* cmd) {
     auto* list = Data<ListData>(cmd);
-    if (!list || (list->trace_commands.empty() && !list->final_history.handle)) return;
+    if (!list) return;
     auto* data = Data<DeviceData>(cmd->get_device());
+    if (!data || !queue->get_native() || !cmd->get_native()) return;
     const std::scoped_lock lock(data->mutex);
+    auto* native_queue = reinterpret_cast<ID3D12CommandQueue*>(static_cast<uintptr_t>(queue->get_native()));
+    if (native_queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+        // Other queues cannot establish a direct-queue proof. Invalidate any
+        // explicit resource touched there; incomplete traces invalidate all.
+        if (list->incomplete_transitions) data->motion_states.clear();
+        for (const auto& t : list->native_transitions) {
+            if (!t.image.handle) { data->motion_states.clear(); continue; }
+            data->motion_states.erase(t.image.handle);
+            if (data->generations.contains(t.image.handle)) data->foreign_motion.insert(t.image.handle);
+        }
+        return;
+    }
+    if (!enable_dlaa && list->trace_commands.empty() && !list->final_history.handle) return;
     auto& trace = data->trace_queues[queue];
     PendingSubmission submission{
         reinterpret_cast<ID3D12CommandQueue*>(static_cast<uintptr_t>(queue->get_native())),
@@ -639,7 +666,7 @@ void TraceSubmission(command_queue* queue, command_list* cmd) {
         }
         trace.uploads.clear();
     }
-    if (!enable_dlaa || !native_queue_hook_ready.load() || (!submission.taa && !list->final_history.handle)) return;
+    if (!enable_dlaa || !native_queue_hook_ready.load()) return;
     if (list->final_history.handle) {
         submission.final_history = list->final_history;
         constexpr auto depth_read = resource_usage::depth_stencil_read | resource_usage::shader_resource;
@@ -702,6 +729,7 @@ void STDMETHODCALLTYPE ExecuteHook(ID3D12CommandQueue* queue, UINT count, ID3D12
         }
     }
     if (batch.empty()) {
+        if (order && count) order->lost_trace = true;
         original_execute(queue, count, lists);
         return;
     }
@@ -712,6 +740,7 @@ void STDMETHODCALLTYPE ExecuteHook(ID3D12CommandQueue* queue, UINT count, ID3D12
     const bool contains_taa = std::any_of(batch.begin(), batch.end(), [](const auto& entry) { return entry.taa; });
     if (!data.dlaa_queue && contains_taa && queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) data.dlaa_queue = proxy;
     if (data.dlaa_queue != proxy) {
+        data.motion_states.clear();
         original_execute(queue, count, lists);
         for (const auto& entry : batch) {
             for (const auto& frame : entry.staged) {
@@ -722,6 +751,11 @@ void STDMETHODCALLTYPE ExecuteHook(ID3D12CommandQueue* queue, UINT count, ID3D12
         return;
     }
     if (!trace.renderer) trace.renderer = std::make_unique<dirt5::DlaaQueue>();
+    // Only use explicit completed whole-texture transitions. No implicit
+    // promotion/decay inference, no simultaneous-access texture proof.
+    const bool complete_batch = order && batch.size() == count;
+    if (!complete_batch || (order && order->lost_trace)) data.motion_states.clear();
+    if (order) order->lost_trace = false;
     bool consumed = false;
     for (const auto& entry : batch) {
         if (!entry.final_history.handle || consumed) continue;
@@ -742,21 +776,49 @@ void STDMETHODCALLTYPE ExecuteHook(ID3D12CommandQueue* queue, UINT count, ID3D12
         }
         if (!failure && ready.frame->deferred_motion) {
             const resource motion{reinterpret_cast<uintptr_t>(ready.frame->deferred_motion.Get())};
-            bool proof = false;
-            if (entry.complete_transitions && ready.deferred_motion_preserved &&
-                ready.submission_serial && serial == ready.submission_serial + 1) {
+            const auto desc = ready.frame->deferred_motion->GetDesc();
+            const auto live = data.generations.find(motion.handle);
+            const bool consecutive = ready.submission_serial && serial == ready.submission_serial + 1;
+            auto state = D3D12_RESOURCE_STATE_COMMON;
+            const auto shader_read = [](D3D12_RESOURCE_STATES value) {
+                return value == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE ||
+                    value == (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            };
+            bool explicit_entry = false, saw_motion = false, alias = false;
+            if (entry.complete_transitions) {
                 for (const auto& t : entry.transitions) {
-                    if (!t.image.handle) break;
+                    if (!t.image.handle) { alias = true; break; }
                     if (t.image != motion) continue;
-                    proof = t.whole_resource && t.flags == D3D12_RESOURCE_BARRIER_FLAG_NONE &&
-                        t.before == resource_usage::shader_resource_non_pixel;
+                    saw_motion = true;
+                    explicit_entry = t.whole_resource && t.flags == D3D12_RESOURCE_BARRIER_FLAG_NONE && shader_read(t.native_before);
+                    if (explicit_entry) state = t.native_before;
                     break;
                 }
             }
-            if (!proof) failure = "deferred motion: composite entry state unverified";
-            else if (trace.evaluated < 10 || trace.evaluated % 600 == 0)
-                reshade::log::message(reshade::log::level::info,
-                    "[Dirt5DLAA] Deferred motion copy verified at composite submission.");
+            bool proof = entry.complete_transitions && ready.deferred_motion_preserved && consecutive && explicit_entry;
+            bool recovered = false;
+            if (!proof && complete_batch && entry.complete_transitions && ready.deferred_motion_preserved && consecutive &&
+                !alias && !saw_motion && live != data.generations.end() && !data.foreign_motion.contains(motion.handle) &&
+                !(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS)) {
+                const auto known = data.motion_states.find(motion.handle);
+                if (known != data.motion_states.end() && known->second.owner == queue &&
+                    known->second.generation == live->second && shader_read(known->second.state)) {
+                    state = known->second.state;
+                    proof = recovered = true;
+                }
+            }
+            if (!proof) {
+                failure = !consecutive ? "deferred motion: submission gap" : !ready.deferred_motion_preserved ?
+                    "deferred motion: TAA changed motion" : !entry.complete_transitions ? "deferred motion: incomplete composite trace" :
+                    alias ? "deferred motion: composite alias" : saw_motion ? "deferred motion: incompatible entry transition" :
+                    "deferred motion: no verified queue state";
+            } else {
+                ready.frame->deferred_state = state;
+                if (trace.evaluated < 10 || trace.evaluated % 600 == 0)
+                    reshade::log::message(reshade::log::level::info, recovered ?
+                        "[Dirt5DLAA] Motion state recovered from executed queue history." :
+                        "[Dirt5DLAA] Deferred motion copy verified at composite submission.");
+            }
         }
         if (!failure) {
             ready.preset = preset_index.load(std::memory_order_relaxed);
@@ -779,6 +841,7 @@ void STDMETHODCALLTYPE ExecuteHook(ID3D12CommandQueue* queue, UINT count, ID3D12
                                     ready.instances_readable && serial == ready.submission_serial + 1,
                                     static_cast<float>(motion_blur_length.load(std::memory_order_relaxed)) / 100.0f)) {
                 trace.last_evaluation = now;
+                probe_blur.store(blur_scale > 0.0f && motion_view_range.load() == 0);
                 probe_last_success.store(GetTickCount64());
                 probe_reason.store("NGX evaluation submitted");
                 probe_status.store(dirt5::IsUpscale(ready.render.size, ready.history.size) ? 2 : 1);
@@ -816,6 +879,25 @@ void STDMETHODCALLTYPE ExecuteHook(ID3D12CommandQueue* queue, UINT count, ID3D12
         ready = {};
     }
     original_execute(queue, count, lists);
+    if (complete_batch) {
+        for (const auto& entry : batch) {
+            if (!entry.complete_transitions) { data.motion_states.clear(); continue; }
+            for (const auto& t : entry.transitions) {
+                if (!t.image.handle) { data.motion_states.clear(); continue; }
+                data.motion_states.erase(t.image.handle);
+                if (!t.whole_resource || t.flags == D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY ||
+                    data.foreign_motion.contains(t.image.handle)) continue;
+                if (t.native_after != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE &&
+                    t.native_after != (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)) continue;
+                const auto live = data.generations.find(t.image.handle);
+                if (live == data.generations.end()) continue;
+                const auto desc = Native<ID3D12Resource>(t.image)->GetDesc();
+                if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT ||
+                    desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) continue;
+                data.motion_states[t.image.handle] = {live->second, t.native_after, queue};
+            }
+        }
+    }
     if (contains_taa) {
         if (trace.ready.frame) {
             ProbeOff("no matching composite submission");
@@ -1149,7 +1231,7 @@ void Barriers(command_list* cmd, uint32_t count, const resource* images,
             continue;
         }
         const Transition transition{images[i], before[i], after[i], native.Flags,
-            native.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES};
+            native.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, native.Transition.StateBefore, native.Transition.StateAfter};
         if (i < list->barrier_count) list->barriers[i] = transition;
         list->native_transitions.push_back(transition);
     }
