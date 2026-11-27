@@ -270,7 +270,7 @@ void LoadSettings(const std::wstring& directory) {
 
 void DrawSettings(effect_runtime*) {
     constexpr const char* modes[]{"Stock TAA", "DLAA / DLSS (automatic)", "Unfiltered RGB (diagnostic)"};
-    ImGui::TextUnformatted("DIRT 5 DLSS - Fix 7 - Read Transitions / Coverage");
+    ImGui::TextUnformatted("DIRT 5 DLSS - Fix 8 - Motion Trace / Coverage");
     if (ImGui::Checkbox("Native sharpening (restart required)", &native_sharpen_pending)) {
         reshade::set_config_value(nullptr, kSettingsSection, "NativeSharpening", native_sharpen_pending);
     }
@@ -334,11 +334,13 @@ void DrawSettings(effect_runtime*) {
     ImGui::SetItemTooltip("Scales the soft blur span limit. 100%% = original. Higher values may cost GPU time or reveal artifacts.");
 
     static int motion_range = 16;
-    static bool show_ids = false;
+    bool show_ids = motion_view_range.load() == 256u;
     if (ImGui::Checkbox("Show surface IDs", &show_ids)) motion_view_range.store(show_ids ? 256u : 0u);
-    bool show_motion = motion_view_range.load(std::memory_order_relaxed) != 0 && !show_ids;
+    bool show_coverage = motion_view_range.load() == 257u;
+    if (ImGui::Checkbox("Show blur coverage", &show_coverage)) motion_view_range.store(show_coverage ? 257u : 0u);
+    const auto debug_mode = motion_view_range.load();
+    bool show_motion = debug_mode > 0 && debug_mode <= 128;
     if (ImGui::Checkbox("Show DLSS motion vectors", &show_motion)) {
-        show_ids = false;
         motion_view_range.store(show_motion ? static_cast<unsigned>(motion_range) : 0, std::memory_order_relaxed);
     }
     ImGui::SetItemTooltip("Replaces the scene with the vectors supplied to NGX while automatic DLAA / DLSS is active.");
@@ -565,18 +567,37 @@ bool PreservedAfterTaa(const ListData& list, resource input, size_t first) {
     if (list.incomplete_transitions || first > list.native_transitions.size()) return false;
     for (size_t i = first; i < list.native_transitions.size(); ++i) {
         const auto& transition = list.native_transitions[i];
-        if (!transition.image.handle) return false;
-        if (transition.image != input) continue;
-        // A completed transition between read-only states does not write pixels.
-        // Still require independent entry-state proof before the deferred copy.
-        constexpr unsigned reads = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_COPY_SOURCE;
-        const auto before = static_cast<unsigned>(transition.native_before);
-        const auto after = static_cast<unsigned>(transition.native_after);
-        if (!transition.whole_resource || transition.flags != D3D12_RESOURCE_BARRIER_FLAG_NONE ||
-            !before || !after || (before & ~reads) || (after & ~reads)) return false;
+        if (!transition.image.handle || transition.image == input) return false;
     }
     return true;
+}
+
+bool MotionPreservedAfterTaa(const ListData& list, resource input, size_t first, bool report) {
+    if (report) {
+        char line[256];
+        std::snprintf(line, sizeof(line), "[Dirt5DLAA] Fix8 motion trace: resource=%llX first=%zu total=%zu incomplete=%d",
+            static_cast<unsigned long long>(input.handle), first, list.native_transitions.size(), int(list.incomplete_transitions));
+        reshade::log::message(reshade::log::level::info, line);
+    }
+    if (list.incomplete_transitions || first > list.native_transitions.size()) return false;
+    constexpr unsigned reads = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_COPY_SOURCE;
+    bool preserved = true;
+    for (size_t i = 0; i < list.native_transitions.size(); ++i) {
+        const auto& t = list.native_transitions[i];
+        if (t.image.handle && t.image != input) continue;
+        const auto before = static_cast<unsigned>(t.native_before), after = static_cast<unsigned>(t.native_after);
+        if (report) {
+            char line[256];
+            std::snprintf(line, sizeof(line), "[Dirt5DLAA] Fix8 motion barrier index=%zu postTAA=%d alias=%d before=%X after=%X flags=%u whole=%d",
+                i, int(i >= first), int(!t.image.handle), before, after, unsigned(t.flags), int(t.whole_resource));
+            reshade::log::message(reshade::log::level::info, line);
+        }
+        if (i < first) continue;
+        if (!t.image.handle || !t.whole_resource || t.flags != D3D12_RESOURCE_BARRIER_FLAG_NONE ||
+            !before || !after || (before & ~reads) || (after & ~reads)) preserved = false;
+    }
+    return preserved;
 }
 
 void TraceSubmission(command_queue* queue, command_list* cmd) {
@@ -652,7 +673,7 @@ void TraceSubmission(command_queue* queue, command_list* cmd) {
                         submission.ready.depth_readable = PreservedAfterTaa(*list, depth, taa.transition_count);
                         if (taa.frame->deferred_motion) {
                             const resource motion{reinterpret_cast<uintptr_t>(taa.frame->deferred_motion.Get())};
-                            submission.ready.deferred_motion_preserved = PreservedAfterTaa(*list, motion, taa.transition_count);
+                            submission.ready.deferred_motion_preserved = MotionPreservedAfterTaa(*list, motion, taa.transition_count, trace.matches < 8 || trace.matches % 600 == 0);
                         }
                         if (taa.frame->instances) {
                             const resource instances{reinterpret_cast<uintptr_t>(taa.frame->instances.Get())};
