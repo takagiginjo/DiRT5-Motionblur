@@ -219,7 +219,7 @@ float3 BlurScene(float2 uv, int2 renderSize, float3 centerColor, bool upscaled) 
     const int2 center = min(int2(uv * renderSize), renderSize - 1);
     const float centerDepth = SceneDepth.Load(int3(center, 0));
     const float inverseZ = InverseViewZ(centerDepth);
-    if (!(inverseZ < 0.0) || !isfinite(inverseZ)) return centerColor;
+    if (!(inverseZ < 0.0) || !isfinite(inverseZ)) return MotionRange == 257 ? float3(0.65,0,0.65) : centerColor;
 
     const float4 motion = TaggedMotion.Load(int3(center + int2(RenderOrigin), 0));
     const float2 renderUV = (float2(center) + 0.5) / renderSize;
@@ -252,10 +252,10 @@ float3 BlurScene(float2 uv, int2 renderSize, float3 centerColor, bool upscaled) 
                 nativeValid = true;
             }
         }
-        if (!nativeValid) return centerColor;
+        if (!nativeValid) return MotionRange == 257 ? float3(0.65,0,0.65) : centerColor;
     }
     const float span = length(direction * referenceSize);
-    if (!isfinite(span) || span < 1.0) return centerColor;
+    if (!isfinite(span) || span < 1.0) return MotionRange == 257 ? float3(0.06,0.06,0.06) : centerColor;
 
     // Defer the center footprint test until camera agreement has been classified.
     // Keep taps close enough to avoid skipping over spokes or thin scenery.
@@ -282,7 +282,7 @@ float3 BlurScene(float2 uv, int2 renderSize, float3 centerColor, bool upscaled) 
     // not by exact ID. Keep wheels and independently moving tagged cars strict.
     const bool relaxed = !wheel && ((unlabelled && !scenery) || cameraAgreement > 0.85);
     if (upscaled && !scenery && !relaxed &&
-        SampleWeight(uv, renderSize, id, centerDepth, true, false, !wheel && unlabelled, false, motion.xyz) == 0.0) return centerColor;
+        SampleWeight(uv, renderSize, id, centerDepth, true, false, !wheel && unlabelled, false, motion.xyz) == 0.0) return MotionRange == 257 ? float3(0.8,0.04,0.02) : centerColor;
     const float rolloff = (!scenery && abs(id) >= 2.0 ? lerp(5.0, 20.0, cameraAgreement) : 14.0) * clamp(BlurLength, 0.25, 4.0);
     const float extra = max(0.0, span - rolloff);
     const float limitedSpan = min(span, rolloff) + rolloff * extra / (rolloff + extra);
@@ -332,6 +332,10 @@ float3 BlurScene(float2 uv, int2 renderSize, float3 centerColor, bool upscaled) 
         min(finalNormalization, max(max(3.0, originalNormalization * 0.60), acceptedWeight)) : finalNormalization;
     const float coverageNormalization = relaxed ?
         min(thinNormalization, max(max(3.0, originalNormalization * 0.45), acceptedWeight)) : thinNormalization;
+    if (MotionRange == 257) {
+        const float acceptance = saturate(acceptedWeight / max(1.0, float(taps)));
+        return float3(0.75 * (1.0 - acceptance), 0.75 * acceptance, 0.5 * saturate(limitedSpan / 24.0));
+    }
     return centerColor + difference / coverageNormalization;
 }
 
@@ -343,6 +347,13 @@ void main(uint3 thread : SV_DispatchThreadID) {
     const int2 pixel = int2(thread.xy);
     const int2 target = pixel + int2(HistoryX, HistoryY);
     [branch]
+    if (MotionRange == 257) {
+        uint w, h;
+        DlssOutput.GetDimensions(w, h);
+        const int2 rs = int2(RenderWidth, RenderHeight);
+        HistoryColor[target] = BlurScale > 0.0 ? BlurScene((float2(pixel)+0.5)/float2(historySize), rs, float3(0,0,0), any(uint2(w,h)>uint2(rs))) : float3(0.06,0.06,0.06);
+        return;
+    }
     if (MotionRange != 0) {
         const uint2 renderSize = uint2(RenderWidth, RenderHeight);
         // Sample the active render rectangle. NGX can allocate a larger input texture.
