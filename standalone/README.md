@@ -1,12 +1,12 @@
-# DiRT 5 Standalone Motion Blur v0.3
+# DiRT 5 Standalone Motion Blur v0.4
 
 Experimental independent ReShade DX12 add-on. Requires ReShade 6.8.0 full addon support and stock DiRT 5 TAA. Does **not** use or link NVIDIA NGX, DLSS, DLAA, or RenoDX. The existing DLSS addon remains unchanged.
 
 ## First test
 
-Remove the existing Dirt5DLSS.addon64 from the game directory for this test (keep it as backup). Download Dirt5MotionBlur-Standalone-v0.3 from the standalone GitHub Actions workflow, install Dirt5MotionBlur.addon64, and start the game with its normal TAA. Open ReShade's DIRT 5 Motion Blur tab. Start with shutter 1/150 s, intensity 150%, length 100%, 32 samples, depth rejection 50%. All five settings are live. Try 48–64 taps only after confirming performance.
+Remove the existing Dirt5DLSS.addon64 from the game directory for this test (keep it as backup). Download Dirt5MotionBlur-Standalone-v0.4 from the standalone GitHub Actions workflow, install Dirt5MotionBlur.addon64, and start the game with its normal TAA. Open ReShade's DIRT 5 Motion Blur tab. Start with shutter 1/150 s, intensity 150%, length 100%, 32 samples, depth rejection 50%. All five settings are live. Try 48–64 taps only after confirming performance.
 
-Do not install the standalone and DLSS addons together yet: both use D3D12 queue/barrier hooks, so simultaneous operation is not verified or supported. A guard checks the standard DLSS module filename. This version does not replace the motion-vector shader or inject surface IDs; specialized wheel rotation treatment is not present. Native per-pixel camera/object velocity is reconstructed from the game's motion/depth/camera inputs.
+Do not install the standalone and DLSS addons together yet: both use D3D12 queue/barrier hooks, so simultaneous operation is not verified or supported. A guard checks the standard DLSS module filename. This version experimentally restores the existing motion-vector surface-ID shader and guarded instance-pose wheel recognition. Recognized wheels use a 35% rotational exposure and an independent 0.8%-of-height span cap, plus same-ID tap rejection. If instance data is unavailable or recognition fails, the ordinary Remake path remains. Native per-pixel camera/object velocity is reconstructed from the game's motion/depth/camera inputs.
 
 ## Rendering and fallback
 
@@ -21,3 +21,5 @@ Run Build DiRT 5 Standalone Motion Blur in GitHub Actions. Dependencies: ReShade
 Supports both DIRT5.exe and game_release.exe (Xbox/UWP). Initialization diagnostics distinguish executable rejection from DLSS addon conflicts. This change addresses startup only; gameplay rendering remains to be verified.
 
 V0.2 logs showed repeated isolated-submission rejection and successful staging in later gameplay. V0.3 permits multi-list batches when the composite is first; does not relax the verified history/depth guards. Compilation and in-game validation pending.
+
+V0.4 retains the v0.3 scenery sampling and submission guards. The VRS activation workaround is still required; the precise failing staging condition has not been established. Wheel classification and build remain unverified. v0.3 rollback commit 53937127e72cacc7edb645c134c134de27a2f775.
