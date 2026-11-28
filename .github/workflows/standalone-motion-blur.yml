@@ -2,7 +2,7 @@ name: Build DiRT 5 Standalone Motion Blur
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [experiment/taa-motion-capture]
     paths:
       - 'standalone/**'
       - '.github/workflows/standalone-motion-blur.yml'
@@ -43,6 +43,8 @@ jobs:
           if ($LASTEXITCODE) { throw 'Remake HLSL compile failed' }
           & $dxc.FullName -T ps_6_0 -E main -O3 -WX -Fh "$out/motion-id.inc" -Vn kMotionIdPS standalone/motion-id.hlsl
           if ($LASTEXITCODE) { throw 'Motion ID HLSL compile failed' }
+          & $dxc.FullName -T cs_6_0 -E main -O3 -WX -Fh "$out/capture-motion.inc" -Vn kCaptureMotionCS standalone/capture-motion.hlsl
+          if ($LASTEXITCODE) { throw 'Motion capture HLSL compile failed' }
           $objects = foreach ($source in @('buffer','hook','trampoline','hde/hde64')) {
             $obj = Join-Path $out "$(Split-Path -Leaf $source).obj"
             & cl.exe /nologo /TC /O2 /MT /DNDEBUG "/Fo:$obj" /c "$mh/src/$source.c" | Out-Host
@@ -53,6 +55,6 @@ jobs:
           if ($LASTEXITCODE) { throw 'Standalone addon build failed' }
       - uses: actions/upload-artifact@v4
         with:
-          name: Dirt5MotionBlur-Standalone-v0.7
+          name: Dirt5MotionBlur-Standalone-v0.10-taa-capture
           path: build/standalone/Dirt5MotionBlur.addon64
           if-no-files-found: error
