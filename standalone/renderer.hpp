@@ -15,6 +15,7 @@
 #include "prepare.inc"
 #include "pack.inc"
 #include "capture-motion.inc"
+#include "companion-api.hpp"
 
 namespace dirt5 {
 using Microsoft::WRL::ComPtr;
@@ -151,6 +152,21 @@ public:
                 CloseHandle(done);
             }
         }
+        if(companion_context_)companion_api_->destroy(companion_context_);
+        if(companion_module_)FreeLibrary(companion_module_);
+    }
+    bool CompanionAvailable() {
+        if(!companion_api_){
+            HMODULE module=GetModuleHandleW(L"Dirt5DLSSCompanion.addon64");
+            if(!module)return false;
+            auto get=reinterpret_cast<Dirt5GetDlssApi>(GetProcAddress(module,"Dirt5GetDlssApiV1"));
+            if(!get)return false;
+            const auto* api=get();
+            if(!api||api->version!=1||api->size!=sizeof(Dirt5DlssApiV1))return false;
+            if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,reinterpret_cast<LPCWSTR>(get),&companion_module_))return false;
+            companion_api_=api;
+        }
+        return companion_api_->enabled()!=FALSE;
     }
     bool Track(ID3D12CommandQueue* queue, const std::shared_ptr<Frame>& frame) {
         if (!fence_) {
@@ -178,12 +194,20 @@ public:
     }
     bool Run(ID3D12CommandQueue* queue, ExecuteLists execute, const std::shared_ptr<Frame>& frame,
              Rect render, Rect history, D3D12_RESOURCE_STATES post_state,
-             UINT game_count, ID3D12CommandList* const* game_lists, bool instances_readable, float blur_scale, float blur_length, UINT samples, UINT rejection) {
-        if (disabled_ || !fence_ || !frame || !game_count || !game_lists || blur_scale <= 0.0f) return false;
+             UINT game_count, ID3D12CommandList* const* game_lists, bool instances_readable, float blur_scale, float blur_length, UINT samples, UINT rejection, float jitter_x, float jitter_y, bool reset) {
+        if (disabled_ || !fence_ || !frame || !game_count || !game_lists || (blur_scale <= 0.0f && !CompanionAvailable())) return false;
         if (!render.Fits(frame->staging->color_size) || !history.Fits(Size(frame->history.Get()))) return false;
         Prune();
         if (!initialized_ && !Initialize()) { disabled_ = true; return false; }
         if (!EnsureSize(render.size, history.size)) return false;
+        bool dlss=false;
+        if(CompanionAvailable()){
+            if(!companion_context_)companion_context_=companion_api_->create(device_.Get());
+            if(companion_context_)dlss=companion_api_->ensure(companion_context_,queue,execute,
+                render.size.width,render.size.height,history.size.width,history.size.height,
+                fence_->GetCompletedValue()>=serial_)!=FALSE;
+        }
+        if(!dlss){companion_reset_=true;if(blur_scale<=0.0f)return false;}
         EvalSlot* selected = nullptr;
         for (auto& slot : slots_) if (slot.serial <= fence_->GetCompletedValue()) { selected = &slot; break; }
         if (!selected) return false;
@@ -193,7 +217,12 @@ public:
             disabled_ = true;
             return false;
         }
-        PopulateDescriptors(slot, *frame, instances_readable && frame->instances && frame->instance_count > 1);
+        if(dlss&&!slot.reconstructed){
+            if(!Texture(device_.Get(),DXGI_FORMAT_R16G16B16A16_FLOAT,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,slot.reconstructed.GetAddressOf(),history.size))dlss=false;
+        }
+        if(!dlss&&blur_scale<=0.0f){slot.list->Close();slot.restore_list->Close();return false;}
+        PopulateDescriptors(slot, *frame, instances_readable && frame->instances && frame->instance_count > 1,dlss);
         auto* list = slot.list.Get();
         auto* restore = slot.restore_list.Get();
         auto* staged_color = frame->staging->color.Get();
@@ -231,10 +260,19 @@ public:
             Transition(native_history, src, write), Transition(clean, dst, read)
         };
         list->ResourceBarrier(static_cast<UINT>(std::size(prepare_done)), prepare_done);
+        if(dlss){
+            if(!companion_api_->evaluate(companion_context_,list,slot.color.Get(),slot.depth.Get(),slot.motion.Get(),
+                slot.reconstructed.Get(),render.size.width,render.size.height,jitter_x,jitter_y,reset||companion_reset_)){
+                companion_reset_=true;list->Close();restore->Close();return false;
+            }
+            auto b=Transition(slot.reconstructed.Get(),write,read);
+            list->ResourceBarrier(1,&b);
+            list->SetDescriptorHeaps(1,heaps);
+        }
         list->SetComputeRootSignature(pack_root_.Get());
         list->SetPipelineState(pack_.Get());
         list->SetComputeRootDescriptorTable(0, Gpu(slot, 6));
-        const UINT settings[]{0u, history.x, history.y, history.size.width, history.size.height,
+        const UINT settings[]{dlss?companion_api_->sharpening():0u, history.x, history.y, history.size.width, history.size.height,
             0u, render.size.width, render.size.height, std::bit_cast<UINT>(blur_scale),
             render.x, render.y, std::bit_cast<UINT>(blur_length), samples, rejection};
         list->SetComputeRoot32BitConstants(1, static_cast<UINT>(std::size(settings)), settings, 0);
@@ -247,6 +285,7 @@ public:
             Transition(slot.depth.Get(), read, write), Transition(slot.color.Get(), read, write)
         };
         list->ResourceBarrier(static_cast<UINT>(std::size(done)), done);
+        if(dlss){auto b=Transition(slot.reconstructed.Get(),read,write);list->ResourceBarrier(1,&b);}
 
         // Record restoration before submitting anything, so an allocation or
         // recording failure cannot leave a deliberately blurred TAA history.
@@ -273,6 +312,8 @@ public:
         execute(queue,static_cast<UINT>(merged.size()),merged.data());
         slot.serial = serial_ + 1;
         Track(queue, frame); // even if signaling fails, the composite was already submitted.
+        companion_reset_=!dlss;
+        if(dlss && (++dlss_frames_<=5||dlss_frames_%600==0))reshade::log::message(reshade::log::level::info,"[Dirt5MotionBlur] Companion reconstruction + motion blur composite submitted; native TAA restored.");
         return true;
     }
 private:
@@ -280,7 +321,7 @@ private:
         ComPtr<ID3D12CommandAllocator> allocator, restore_allocator;
         ComPtr<ID3D12GraphicsCommandList> list, restore_list;
         ComPtr<ID3D12DescriptorHeap> descriptors;
-        ComPtr<ID3D12Resource> motion, depth, color, output;
+        ComPtr<ID3D12Resource> motion, depth, color, output, reconstructed;
         UINT64 serial = 0;
     };
     std::array<EvalSlot, 3> slots_{};
@@ -293,6 +334,11 @@ private:
     UINT increment_ = 0;
     bool initialized_ = false, disabled_ = false;
     Extent render_size_{}, history_size_{};
+    HMODULE companion_module_=nullptr;
+    const Dirt5DlssApiV1* companion_api_=nullptr;
+    void* companion_context_=nullptr;
+    bool companion_reset_=true;
+    unsigned dlss_frames_=0;
 
     bool Pipeline(bool prepare, const void* code, size_t size, ID3D12RootSignature** signature,
                   ID3D12PipelineState** pipeline) {
@@ -360,6 +406,7 @@ private:
         constexpr auto write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         constexpr auto flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         for (auto& slot : slots_) {
+            slot.reconstructed.Reset();
             if (!Texture(device_.Get(), DXGI_FORMAT_R16G16_FLOAT, write, flags, slot.motion.ReleaseAndGetAddressOf(), render) ||
                 !Texture(device_.Get(), DXGI_FORMAT_R32_FLOAT, write, flags, slot.depth.ReleaseAndGetAddressOf(), render) ||
                 !Texture(device_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, write, flags, slot.color.ReleaseAndGetAddressOf(), render) ||
@@ -379,7 +426,7 @@ private:
     D3D12_GPU_DESCRIPTOR_HANDLE Gpu(const EvalSlot& slot, UINT index) const {
         return {slot.descriptors->GetGPUDescriptorHandleForHeapStart().ptr + UINT64(index) * increment_};
     }
-    void PopulateDescriptors(const EvalSlot& slot, const Frame& frame, bool use_instances) {
+    void PopulateDescriptors(const EvalSlot& slot, const Frame& frame, bool use_instances,bool dlss) {
         auto srv = [&](UINT index, ID3D12Resource* image, DXGI_FORMAT format) {
             D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
             desc.Format = format;
@@ -400,7 +447,7 @@ private:
         uav(3, slot.motion.Get(), DXGI_FORMAT_R16G16_FLOAT);
         uav(4, slot.depth.Get(), DXGI_FORMAT_R32_FLOAT);
         uav(5, slot.color.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-        srv(6, slot.output.Get(), DXGI_FORMAT_R11G11B10_FLOAT);
+        srv(6, dlss?slot.reconstructed.Get():slot.output.Get(), dlss?DXGI_FORMAT_R16G16B16A16_FLOAT:DXGI_FORMAT_R11G11B10_FLOAT);
         srv(7, slot.motion.Get(), DXGI_FORMAT_R16G16_FLOAT);
         srv(8, slot.depth.Get(), DXGI_FORMAT_R32_FLOAT);
         srv(9, frame.staging->motion.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
