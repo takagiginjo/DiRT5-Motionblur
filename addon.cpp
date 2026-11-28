@@ -168,6 +168,7 @@ std::atomic_uint motion_view_range{0};
 std::atomic_int motion_blur{0};
 std::atomic_int motion_blur_intensity{100};
 std::atomic_int motion_blur_length{100};
+std::atomic_bool remake_blur{false};
 
 constexpr char kSettingsSection[] = "DIRT5_DLAA";
 constexpr char kSettingsTab[] = "DIRT 5 DLSS";
@@ -265,6 +266,13 @@ void DrawSettings(effect_runtime*) {
         reshade::set_config_value(nullptr, kSettingsSection, "MotionBlurIntensity", intensity);
     }
     ImGui::SetItemTooltip("Live exposure multiplier. 100%% = original preset. Blur is limited to one frame of motion.");
+
+    bool remake = remake_blur.load(std::memory_order_relaxed);
+    if (ImGui::Checkbox("FF7 Remake style sampling (live)", &remake)) {
+        remake_blur.store(remake, std::memory_order_relaxed);
+        reshade::set_config_value(nullptr, kSettingsSection, "RemakeBlur", remake);
+    }
+    ImGui::SetItemTooltip("Centered 32-64 tap shutter with bilinear filtering. Off restores DriveClub sampling. Wheels retain their existing path.");
 
     int length = motion_blur_length.load(std::memory_order_relaxed);
     if (ImGui::SliderInt("Motion blur length", &length, 25, 400, "%d%%", ImGuiSliderFlags_AlwaysClamp)) {
@@ -698,6 +706,7 @@ void STDMETHODCALLTYPE ExecuteHook(ID3D12CommandQueue* queue, UINT count, ID3D12
                                     dirt5::kPresets[ready.preset],
                                     motion_view_range.load(std::memory_order_relaxed), blur_scale,
                                     ready.instances_readable && serial == ready.submission_serial + 1,
+                                    (remake_blur.load(std::memory_order_relaxed) ? -1.0f : 1.0f) *
                                     static_cast<float>(motion_blur_length.load(std::memory_order_relaxed)) / 100.0f)) {
                 trace.last_evaluation = now;
                 ++trace.evaluated;
@@ -1371,6 +1380,9 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon, HMODULE reshade_m
     int intensity = 100;
     reshade::get_config_value(nullptr, kSettingsSection, "MotionBlurIntensity", intensity);
     motion_blur_intensity.store(std::clamp(intensity, 0, 400), std::memory_order_relaxed);
+    bool remake = false;
+    reshade::get_config_value(nullptr, kSettingsSection, "RemakeBlur", remake);
+    remake_blur.store(remake, std::memory_order_relaxed);
     int blur_length = 100;
     reshade::get_config_value(nullptr, kSettingsSection, "MotionBlurLength", blur_length);
     motion_blur_length.store(std::clamp(blur_length, 25, 400), std::memory_order_relaxed);
@@ -1384,9 +1396,9 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon, HMODULE reshade_m
     Events<true>();
     reshade::register_overlay(kSettingsTab, DrawSettings);
     reshade::log::message(reshade::log::level::info,
-        enable_dlaa ? "[Dirt5DLAA] Initialized v1.14 Intensity (automatic DLAA / DLSS)." :
-        pass_through ? "[Dirt5DLAA] Initialized v1.14 Intensity (experimental color pass-through)." :
-                       "[Dirt5DLAA] Initialized v1.14 Intensity (stock TAA).");
+        enable_dlaa ? "[Dirt5DLAA] Initialized v1.15 Remake comparison (automatic DLAA / DLSS)." :
+        pass_through ? "[Dirt5DLAA] Initialized v1.15 Remake comparison (experimental color pass-through)." :
+                       "[Dirt5DLAA] Initialized v1.15 Remake comparison (stock TAA).");
     if (enable_dlaa) {
         char line[96];
         std::snprintf(line, sizeof(line), "[Dirt5DLAA] Sharpening=%d (0-100).", sharpening.load(std::memory_order_relaxed));
