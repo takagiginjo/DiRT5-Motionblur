@@ -195,6 +195,12 @@ bool NearbyScenerySupportsCamera(int2 center, int2 renderSize, float inverseZ) {
     return support >= 2;
 }
 
+// Remake centered shutter sampling, adapted from Shader-References.
+// Keep DiRT 5's reprojection, surface IDs, depth and wheel paths.
+float RemakeNoise(float2 pixel) {
+    return frac(52.9829189 * frac(dot(floor(pixel), float2(0.06711056, 0.00583715))));
+}
+
 float3 BlurScene(float2 uv, int2 renderSize, float3 centerColor, bool upscaled) {
     const int2 center = min(int2(uv * renderSize), renderSize - 1);
     const float centerDepth = SceneDepth.Load(int3(center, 0));
@@ -257,7 +263,7 @@ float3 BlurScene(float2 uv, int2 renderSize, float3 centerColor, bool upscaled) 
                 (1.0 - smoothstep(1.10, 1.30, ratio)) * smoothstep(0.95, 0.99, alignment);
         }
     }
-    const float rolloff = (!scenery && abs(id) >= 2.0 ? lerp(5.0, 14.0, cameraAgreement) : 14.0) * clamp(BlurLength, 0.25, 4.0);
+    const float rolloff = (!scenery && abs(id) >= 2.0 ? lerp(5.0, 14.0, cameraAgreement) : 14.0) * clamp(abs(BlurLength), 0.25, 4.0);
     const float extra = max(0.0, span - rolloff);
     const float limitedSpan = min(span, rolloff) + rolloff * extra / (rolloff + extra);
     const float spanScale = limitedSpan / span;
@@ -265,6 +271,34 @@ float3 BlurScene(float2 uv, int2 renderSize, float3 centerColor, bool upscaled) 
     const float jitter = frac(dot(floor(uv * float2(HistoryWidth, HistoryHeight)), float2(0.7548777, 0.5698403)));
     const int baseTaps = limitedSpan > 14.0 ? 17 : 9;
     const int taps = max(baseTaps, min(65, 1 + 2 * int(ceil(limitedSpan / 3.0))));
+    const bool remake = BlurLength < 0.0 && !wheel;
+    [branch]
+    if (remake) {
+        // Use a dense centered shutter with subpixel color filtering at every
+        // resolution. Preserve surface/depth gates; never cross a tagged car.
+        const int count = clamp(int(ceil(limitedSpan / 0.75)), 32, 64);
+        const float noise = RemakeNoise(uv * float2(HistoryWidth, HistoryHeight)) - 0.5;
+        float3 sum = 0.0;
+        float total = 0.0;
+        [loop]
+        for (int i = 0; i < count; ++i) {
+            const float t = (float(i) + 0.5 + noise) / float(count) - 0.5;
+            const float2 tapUV = uv + direction * t;
+            if (any(tapUV < 0.0) || any(tapUV >= 1.0)) continue;
+            // Bilinear reads have a footprint even at native resolution.
+            const float weight = SampleWeight(tapUV, renderSize, id, centerDepth, true, scenery);
+            if (weight > 0.0) {
+                sum += DlssOutput.SampleLevel(LinearClamp, tapUV, 0.0).rgb * weight;
+                total += weight;
+            }
+        }
+        if (total <= 1e-5) return centerColor;
+        // Normalized accumulation avoids fading to sharp center when
+        // foreground taps are rejected; limit sparse-tap smears on tagged objects.
+        const float coverage = scenery ? saturate(total / max(2.0, float(count) * 0.15)) :
+            saturate(total / max(2.0, float(count) * 0.5));
+        return lerp(centerColor, sum / total, coverage);
+    }
     const float stepSize = 1.0 / (taps - 1);
     float3 difference = 0.0;
     int silhouetteRejects = 0;
