@@ -51,6 +51,6 @@ jobs:
           if ($LASTEXITCODE) { throw 'Standalone addon build failed' }
       - uses: actions/upload-artifact@v4
         with:
-          name: Dirt5MotionBlur-Standalone-v0.2
+          name: Dirt5MotionBlur-Standalone-v0.3
           path: build/standalone/Dirt5MotionBlur.addon64
           if-no-files-found: error
