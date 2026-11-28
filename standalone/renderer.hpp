@@ -10,6 +10,7 @@
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "prepare.inc"
 #include "pack.inc"
@@ -129,8 +130,8 @@ public:
     }
     bool Run(ID3D12CommandQueue* queue, ExecuteLists execute, const std::shared_ptr<Frame>& frame,
              Rect render, Rect history, D3D12_RESOURCE_STATES post_state,
-             ID3D12CommandList* composite, float blur_scale, float blur_length, UINT samples, UINT rejection) {
-        if (disabled_ || !fence_ || !frame || !composite || blur_scale <= 0.0f) return false;
+             UINT game_count, ID3D12CommandList* const* game_lists, float blur_scale, float blur_length, UINT samples, UINT rejection) {
+        if (disabled_ || !fence_ || !frame || !game_count || !game_lists || blur_scale <= 0.0f) return false;
         if (!render.Fits(frame->staging->color_size) || !history.Fits(Size(frame->history.Get()))) return false;
         Prune();
         if (!initialized_ && !Initialize()) { disabled_ = true; return false; }
@@ -212,12 +213,16 @@ public:
             disabled_ = true;
             return false;
         }
-        ID3D12CommandList* pre[]{list};
-        ID3D12CommandList* game[]{composite};
-        ID3D12CommandList* post[]{restore};
-        execute(queue, 1, pre);
-        execute(queue, 1, game);
-        execute(queue, 1, post);
+        // Keep the original game batch intact in order and preserve the
+        // ExecuteCommandLists boundary (implicit resource decay occurs there).
+        // Only the verified first composite list sees the temporary blur.
+        std::vector<ID3D12CommandList*> merged;
+        merged.reserve(static_cast<size_t>(game_count)+2);
+        merged.push_back(list);
+        merged.push_back(game_lists[0]);
+        merged.push_back(restore);
+        for(UINT i=1;i<game_count;++i) merged.push_back(game_lists[i]);
+        execute(queue,static_cast<UINT>(merged.size()),merged.data());
         slot.serial = serial_ + 1;
         Track(queue, frame); // even if signaling fails, the composite was already submitted.
         return true;
