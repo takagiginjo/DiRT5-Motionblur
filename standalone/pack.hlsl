@@ -107,7 +107,18 @@ void main(uint3 thread : SV_DispatchThreadID) {
     const uint2 renderSize=uint2(RenderWidth,RenderHeight);
     const uint2 target=thread.xy+uint2(HistoryX,HistoryY);
     const float2 uv=(float2(thread.xy)+0.5)/float2(historySize);
-    const float3 center=CleanHistory.Load(int3(thread.xy,0));
+    float3 center=CleanHistory.Load(int3(thread.xy,0));
+    // Optional bounded sharpening on the reconstructed source. Zero is identical to v0.11.
+    if(Reserved0>0u){
+        const int2 cp=int2(thread.xy),hi=int2(historySize)-1;
+        const float3 l=CleanHistory.Load(int3(max(cp-int2(1,0),0),0));
+        const float3 r=CleanHistory.Load(int3(min(cp+int2(1,0),hi),0));
+        const float3 u=CleanHistory.Load(int3(max(cp-int2(0,1),0),0));
+        const float3 d=CleanHistory.Load(int3(min(cp+int2(0,1),hi),0));
+        const float3 lo=min(center,min(min(l,r),min(u,d)));
+        const float3 high=max(center,max(max(l,r),max(u,d)));
+        center=clamp(center+(float(Reserved0)*0.01)*(center-(l+r+u+d)*0.25),lo,high);
+    }
     const int2 rp=min(int2(uv*float2(renderSize)),int2(renderSize)-1);
     const float2 motion=MotionPixels.Load(int3(rp,0));
     float2 delta=motion/float2(renderSize)*BlurScale;
