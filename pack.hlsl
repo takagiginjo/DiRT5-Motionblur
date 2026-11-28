@@ -237,7 +237,11 @@ float3 BlurScene(float2 uv, int2 renderSize, float3 centerColor, bool upscaled) 
     const float span = length(direction * referenceSize);
     if (!isfinite(span) || span < 1.0) return centerColor;
 
-    if (upscaled && !scenery && SampleWeight(uv, renderSize, id, centerDepth, true, false) == 0.0) return centerColor;
+    // Experimental translucent/unlabelled coverage: preserve native direction
+    // and depth protection, but permit camera-following samples across untagged
+    // edges where the opaque surface ID may not describe the visible particle.
+    const bool particleCandidate = !wheel && unlabelled && span >= 2.0;
+    if (upscaled && !scenery && !particleCandidate && SampleWeight(uv, renderSize, id, centerDepth, true, false) == 0.0) return centerColor;
     // Keep taps close enough to avoid skipping over spokes or thin scenery.
     // Experimental: a tagged non-wheel instance whose screen motion closely
     // follows camera-only motion may be a trackside animated prop or spectator.
@@ -279,7 +283,17 @@ float3 BlurScene(float2 uv, int2 renderSize, float3 centerColor, bool upscaled) 
             if (!all(isfinite(tapUV))) continue;
         }
         if (any(tapUV < 0.0) || any(tapUV >= 1.0)) continue;
-        const float weight = SampleWeight(tapUV, renderSize, id, centerDepth, upscaled, scenery);
+        float weight = SampleWeight(tapUV, renderSize, id, centerDepth, upscaled, scenery);
+        if (particleCandidate && weight == 0.0) {
+            const int2 p = min(int2(tapUV * renderSize), renderSize - 1);
+            const float4 m = TaggedMotion.Load(int3(p + int2(RenderOrigin), 0));
+            const float z = InverseViewZ(SceneDepth.Load(int3(p, 0)));
+            // Never borrow samples from tagged cars/wheels or across large depth gaps.
+            if (abs(m.w) < 2.0 && all(isfinite(m)) && isfinite(z) && z < 0.0) {
+                const float relativeGap = abs(z - inverseZ) / max(max(abs(z), abs(inverseZ)), 1e-6);
+                weight = 0.35 * (1.0 - smoothstep(0.02, 0.12, relativeGap));
+            }
+        }
         silhouetteRejects += weight == MovingSilhouette;
         if (weight > 0.0) {
             const float3 sampleColor = upscaled ? DlssOutput.SampleLevel(LinearClamp, tapUV, 0.0).rgb :
