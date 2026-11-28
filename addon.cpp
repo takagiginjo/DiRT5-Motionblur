@@ -6,6 +6,10 @@
 #include <MinHook.h>
 #include "dlaa.hpp"
 #include "motion-id.inc"
+#include "native-41177900.inc"
+#include "native-8507BAFD.inc"
+#include "native-984E7E8B.inc"
+#include "native-70615BEB.inc"
 
 #include <algorithm>
 #include <array>
@@ -142,6 +146,29 @@ bool trace_jitter = false;
 bool enable_dlaa = false;
 bool capture_frames = false;
 std::atomic_int sharpening{0};
+// Ported from the tested fix-8 branch. Independent of NGX and frame capture.
+bool native_sharpen_pending = false;
+bool native_sharpen_active = false; // true = preserve stock sharpening
+std::atomic<unsigned> native_sharpen_patches{0};
+struct NativeSharpVariant {
+    uint32_t hash;
+    size_t original_size;
+    const unsigned char* code;
+    size_t size;
+};
+constexpr NativeSharpVariant kNativeSharpVariants[] = {
+    {0x41177900, 7795, kNativeNoSharp_41177900, sizeof(kNativeNoSharp_41177900)},
+    {0x8507BAFD, 8239, kNativeNoSharp_8507BAFD, sizeof(kNativeNoSharp_8507BAFD)},
+    {0x984E7E8B, 20231, kNativeNoSharp_984E7E8B, sizeof(kNativeNoSharp_984E7E8B)},
+    {0x70615BEB, 20723, kNativeNoSharp_70615BEB, sizeof(kNativeNoSharp_70615BEB)},
+};
+bool IsOriginalOrPatchedComposite(const shader_desc& shader) {
+    const auto& v = kNativeSharpVariants[0];
+    if (!shader.code) return false;
+    if (shader.code_size == v.size && std::memcmp(shader.code, v.code, v.size) == 0) return true;
+    return shader.code_size == v.original_size &&
+        renodx::utils::hash::ComputeCRC32(static_cast<const uint8_t*>(shader.code), shader.code_size) == kCompositeHash;
+}
 std::atomic_uint motion_view_range{0};
 std::atomic_int motion_blur{0};
 std::atomic_int motion_blur_intensity{100};
@@ -204,7 +231,13 @@ void LoadSettings(const std::wstring& directory) {
 
 void DrawSettings(effect_runtime*) {
     constexpr const char* modes[]{"Stock TAA", "DLAA / DLSS (automatic)", "Unfiltered RGB (diagnostic)"};
-    ImGui::TextUnformatted("DIRT 5 DLSS v1.15 Independent Blur");
+    ImGui::TextUnformatted("DIRT 5 DLSS v1.15b Independent Blur + Native Sharpening");
+    if (ImGui::Checkbox("Native sharpening (restart required)", &native_sharpen_pending)) {
+        reshade::set_config_value(nullptr, kSettingsSection, "NativeSharpening", native_sharpen_pending);
+    }
+    ImGui::Text("Native sharpening: %s | PSO patches: %u",
+        native_sharpen_active ? "stock" : "bypass requested", native_sharpen_patches.load());
+    ImGui::SetItemTooltip("Matched stock SDR/HDR composite variants, independent of DLSS and motion blur. Restart after changing.");
     if (ImGui::Combo("Anti-aliasing", &pending_settings.mode, modes, static_cast<int>(std::size(modes)))) {
         reshade::set_config_value(nullptr, kSettingsSection, "Mode", pending_settings.mode);
     }
@@ -912,7 +945,20 @@ bool CreatePipeline(device* dev, pipeline_layout layout, uint32_t count, const p
             motion_target = *static_cast<const format*>(object.data) == format::r16g16b16a16_float;
         }
     }
-    if (!motion_target || !pixel || !pixel->code || pixel->code_size != 5067 ||
+    if (pixel && pixel->code && !native_sharpen_active) {
+        for (const auto& v : kNativeSharpVariants) {
+            if (pixel->code_size != v.original_size ||
+                renodx::utils::hash::ComputeCRC32(static_cast<const uint8_t*>(pixel->code), pixel->code_size) != v.hash) continue;
+            pixel->code = v.code;
+            pixel->code_size = v.size;
+            ++native_sharpen_patches;
+            char line[128];
+            std::snprintf(line, sizeof(line), "[Dirt5DLAA] Native sharpening bypass substituted PS %08X.", static_cast<unsigned>(v.hash));
+            reshade::log::message(reshade::log::level::info, line);
+            return true;
+        }
+    }
+    if (!capture_frames || !motion_target || !pixel || !pixel->code || pixel->code_size != 5067 ||
         renodx::utils::hash::ComputeCRC32(static_cast<const uint8_t*>(pixel->code), pixel->code_size) != kMotionPixelHash) return false;
     auto* data = Data<DeviceData>(dev);
     if (!data) return false;
@@ -938,8 +984,7 @@ void InitPipeline(device* dev, pipeline_layout, uint32_t count,
              (!capture_frames || objects[i].type != pipeline_subobject_type::pixel_shader))) continue;
         const auto& shader = *static_cast<const shader_desc*>(objects[i].data);
         if (objects[i].type == pipeline_subobject_type::pixel_shader) {
-            if (shader.code && shader.code_size == 7795 &&
-                renodx::utils::hash::ComputeCRC32(static_cast<const uint8_t*>(shader.code), shader.code_size) == kCompositeHash) {
+            if (IsOriginalOrPatchedComposite(shader)) {
                 const std::scoped_lock lock(data->mutex);
                 data->composite_pipelines.insert(pso.handle);
                 reshade::log::message(reshade::log::level::info, "[Dirt5DLAA] Found HistoryToBackBufferPSMain 41177900.");
@@ -1318,8 +1363,10 @@ template <bool Register> void Events() {
     DIRT5_EVENT(push_descriptors, BindRootDescriptors);
     DIRT5_EVENT(barrier, Barriers);
     DIRT5_EVENT(dispatch, Dispatch);
-    if (capture_frames) {
+    if (capture_frames || !native_sharpen_active) {
         DIRT5_EVENT(create_pipeline, CreatePipeline);
+    }
+    if (capture_frames) {
         DIRT5_EVENT(init_command_queue, InitDlaaQueue);
         DIRT5_EVENT(draw, FindComposite);
     }
@@ -1346,6 +1393,12 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon, HMODULE reshade_m
         }
     }
     LoadSettings(dirt5::addon_directory);
+    native_sharpen_pending = false;
+    reshade::get_config_value(nullptr, kSettingsSection, "NativeSharpening", native_sharpen_pending);
+    native_sharpen_active = native_sharpen_pending;
+    native_sharpen_patches.store(0);
+    reshade::log::message(reshade::log::level::info, native_sharpen_active ?
+        "[Dirt5DLAA] Native sharpening: stock." : "[Dirt5DLAA] Native sharpening: bypass enabled for four known composite shaders.");
     motion_view_range.store(0, std::memory_order_relaxed);
     int exposure = 0;
     reshade::get_config_value(nullptr, kSettingsSection, "MotionBlur", exposure);
@@ -1367,9 +1420,9 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon, HMODULE reshade_m
     Events<true>();
     reshade::register_overlay(kSettingsTab, DrawSettings);
     reshade::log::message(reshade::log::level::info,
-        enable_dlaa ? "[Dirt5DLAA] Initialized v1.15 Independent Blur (automatic DLAA / DLSS)." :
-        pass_through ? "[Dirt5DLAA] Initialized v1.15 Independent Blur (experimental color pass-through)." :
-                       "[Dirt5DLAA] Initialized v1.15 Independent Blur (stock TAA).");
+        enable_dlaa ? "[Dirt5DLAA] Initialized v1.15b Independent Blur + Native Sharpening (automatic DLAA / DLSS)." :
+        pass_through ? "[Dirt5DLAA] Initialized v1.15b Independent Blur + Native Sharpening (experimental color pass-through)." :
+                       "[Dirt5DLAA] Initialized v1.15b Independent Blur + Native Sharpening (stock TAA).");
     if (capture_frames) {
         char line[96];
         std::snprintf(line, sizeof(line), "[Dirt5DLAA] Sharpening=%d (0-100).", sharpening.load(std::memory_order_relaxed));

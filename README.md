@@ -78,3 +78,12 @@ Stock TAA mode now registers the same capture hooks as automatic mode. A separat
 One conservative staging change accepts a verified full motion render-target-to-read barrier in addition to the original split-barrier END_ONLY form. No claim that this fixes all VRS/startup cases. The previously captured failed startup log had staged=0, so fallback cannot help if capture itself fails. No Windows compilation or in-game validation has been performed for this build.
 
 Test: use equal Render/History/Final, disable dynamic resolution, select stock TAA and restart. Choose DriveClub/High/100% length, check for `Stock TAA + independent motion blur submitted`. Then try automatic mode over repeated cold launches without VRS changes. Send ReShade.log if either path fails. Keep the old addon for rollback; use only one version at a time.
+
+
+## v1.15b: native sharpening restored
+
+The native sharpening checkbox defaults off (bypass), is restart-only, and is independent of NGX and frame capture. Four known composite PS variants are substituted by exact size and CRC. The recognized SDR composite is tracked in original or replaced form. Custom sharpening remains independent.
+
+Build in the existing takagiginjo/DiRT5-Motionblur repository: the included Build.yml checks out the exact fix-8 commit adf8e9647e949a93a710251ef225f610f97ab0a8 for the four original CSO/modified LL pairs and tools/assemble-native.cpp. Those assets are fetched at build time rather than included in this archive. For a local build from the existing repository, restore them with `git restore --source=adf8e9647e949a93a710251ef225f610f97ab0a8 -- shaders/native tools/assemble-native.cpp` (fetch fix-8 first if necessary). Replace the existing Build.yml rather than keeping a duplicate workflow.
+
+Windows compilation and runtime have not been tested for this merged revision. The existing v1.15 TAA fallback limitations still apply.

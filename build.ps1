@@ -27,6 +27,24 @@ foreach ($shader in @(@('prepare', 'kPrepareCS', 'cs_6_0'), @('pack', 'kPackCS',
     if ($LASTEXITCODE -ne 0) { throw "DXC failed for $($shader[0]).hlsl." }
 }
 
+# Exact validated-source inputs are retrieved from fix-8 by the workflow.
+$dxcExe = (Get-Command $Dxc -ErrorAction Stop).Source
+$dxcDll = Join-Path (Split-Path -Parent $dxcExe) 'dxcompiler.dll'
+if (!(Test-Path $dxcDll)) { throw 'dxcompiler.dll is required beside dxc.exe' }
+$headerDir = Join-Path $objectDir 'dxc-headers'
+New-Item -ItemType Directory -Force $headerDir | Out-Null
+$header = Join-Path $headerDir 'dxcapi.h'
+if (!(Test-Path $header)) {
+    Invoke-WebRequest 'https://raw.githubusercontent.com/microsoft/DirectXShaderCompiler/v1.8.2505.1/include/dxc/dxcapi.h' -OutFile $header
+}
+$assembler = Join-Path $objectDir 'assemble-native.exe'
+& cl.exe /nologo /std:c++20 /EHsc /O2 /MT /DNOMINMAX "/I$headerDir" "/Fo:$objectDir\assemble-native.obj" "/Fe:$assembler" (Join-Path $PSScriptRoot 'tools/assemble-native.cpp')
+if ($LASTEXITCODE -ne 0) { throw 'DXIL assembler helper build failed' }
+foreach ($hash in @('41177900','8507BAFD','984E7E8B','70615BEB')) {
+    & $assembler $dxcDll (Join-Path $PSScriptRoot "shaders/native/$hash.ll") (Join-Path $PSScriptRoot "shaders/native/$hash.cso") (Join-Path $objectDir "native-$hash.inc")
+    if ($LASTEXITCODE -ne 0) { throw "DXIL patch validation failed for $hash" }
+}
+
 $hookObjects = foreach ($source in @('buffer', 'hook', 'trampoline', 'hde\hde64')) {
     $object = Join-Path $objectDir "$(Split-Path -Leaf $source).obj"
     & cl.exe /nologo /TC /O2 /MT /DNDEBUG "/Fo:$object" /c "$minHookPath\src\$source.c" | Out-Host
