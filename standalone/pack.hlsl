@@ -35,6 +35,7 @@ struct WheelSpin {
     float3 radial;
     float3 tangent;
     float angle;
+    float confidence;
 };
 
 WheelSpin FindWheelSpin(float id, float3 position, float3 motion) {
@@ -63,7 +64,7 @@ WheelSpin FindWheelSpin(float id, float3 position, float3 motion) {
     const float sine = dot(previousUp, forward);
     const float cosine = dot(previousUp, up);
     const float angle = atan2(sine, cosine);
-    if (!(abs(angle) > 0.12 && abs(angle) < 2.8)) return spin;
+    if (!isfinite(angle)) return spin;
 
     // Reject unrelated draws and mismatched base-instance tags. The wheel
     // mesh is centered on the X axis of a rigid transform at this scale.
@@ -73,11 +74,14 @@ WheelSpin FindWheelSpin(float id, float3 position, float3 motion) {
     const float3 predictedMotion = (currentCenter - previousCenter) +
         mul(currentBasis, local) - mul(previousBasis, local);
     const float3 error = predictedMotion - motion;
-    if (!(dot(error, error) < 0.0025)) return spin;
+    const float residual=length(error);
+    const float confidence=(1.0-smoothstep(0.04,0.12,residual))*smoothstep(0.025,0.15,abs(angle));
+    if (!(confidence>0.0)) return spin;
 
     spin.radial = mul(currentBasis, float3(0, local.y, local.z));
     spin.tangent = mul(currentBasis, float3(0, -local.z, local.y));
     spin.angle = angle;
+    spin.confidence = confidence;
     return spin;
 }
 
@@ -115,14 +119,15 @@ void main(uint3 thread : SV_DispatchThreadID) {
     WheelSpin spin=(WheelSpin)0;
     if(inverseZ<0.0 && isfinite(inverseZ) && abs(tagged.w)>=2.0)
         spin=FindWheelSpin(tagged.w,CameraOrigin.xyz+ViewOffset(renderUV,inverseZ),tagged.xyz);
-    const bool wheel=spin.angle!=0.0;
+    const bool wheel=spin.confidence>0.0;
     // A shorter rotational exposure, independent of scenery length.
     const float angle=spin.angle*BlurScale*0.35;
-    if(wheel) delta=SpinUV(current,ndc,spin,angle);
+    const float2 linearDelta=delta;
+    if(wheel) delta=lerp(linearDelta,SpinUV(current,ndc,spin,angle),spin.confidence);
     float span=length(delta*float2(historySize));
     if(!all(isfinite(delta))||!isfinite(span)||span<1.0){HistoryColor[target]=center;return;}
     const float cap=0.035*float(HistoryHeight)*clamp(BlurLength,0.25,4.0);
-    const float limit=wheel?min(cap,0.008*float(HistoryHeight)):cap;
+    const float limit=lerp(cap,min(cap,0.008*float(HistoryHeight)),spin.confidence);
     const float spanScale=min(1.0,limit/max(span,1e-6));
     delta*=spanScale;
     const int n=clamp(int(SampleLimit),8,64);
@@ -131,12 +136,13 @@ void main(uint3 thread : SV_DispatchThreadID) {
     float3 sum=0.0;float total=0.0;
     [loop] for(int i=0;i<n;++i) {
         const float t=(float(i)+0.5+jitter)/float(n)-0.5;
-        const float2 tap=wheel?uv+SpinUV(current,ndc,spin,angle*spanScale*t):uv+delta*t;
+        const float2 tap=uv+(wheel?lerp(linearDelta*spanScale*t,SpinUV(current,ndc,spin,angle*spanScale*t),spin.confidence):delta*t);
         if(any(tap<0.0)||any(tap>=1.0))continue;
         if(!all(isfinite(tap)))continue;
+        float surfaceWeight=1.0;
         if(wheel){
             const int2 q=min(int2(tap*float2(renderSize)),int2(renderSize)-1);
-            if(TaggedMotion.Load(int3(q+int2(RenderOrigin),0)).w!=tagged.w)continue;
+            if(TaggedMotion.Load(int3(q+int2(RenderOrigin),0)).w!=tagged.w)surfaceWeight=1.0-spin.confidence;
         }
         float weight=1.0;
         [branch] if(RejectionPercent>0u){
@@ -148,6 +154,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
             const float motionEdge=smoothstep(0.30,0.95,length(v-motion)/max(2.0,max(length(v),length(motion))));
             weight=1.0-0.98*saturate(float(RejectionPercent)/100.0)*max(foreground,depthEdge*motionEdge);
         }
+        weight*=surfaceWeight;
         sum+=CleanHistory.SampleLevel(LinearClamp,tap,0.0)*weight;
         total+=weight;
     }
