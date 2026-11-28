@@ -1,10 +1,10 @@
-# DiRT 5 Standalone Motion Blur v0.5
+# DiRT 5 Standalone Motion Blur v0.6
 
 Experimental independent ReShade DX12 add-on. Requires ReShade 6.8.0 full addon support and stock DiRT 5 TAA. Does **not** use or link NVIDIA NGX, DLSS, DLAA, or RenoDX. The existing DLSS addon remains unchanged.
 
 ## First test
 
-Remove the existing Dirt5DLSS.addon64 from the game directory for this test (keep it as backup). Download Dirt5MotionBlur-Standalone-v0.5 from the standalone GitHub Actions workflow, install Dirt5MotionBlur.addon64, and start the game with its normal TAA. Open ReShade's DIRT 5 Motion Blur tab. Start with shutter 1/150 s, intensity 150%, length 100%, 32 samples, depth rejection 50%. All five settings are live. Try 48–64 taps only after confirming performance.
+Remove the existing Dirt5DLSS.addon64 from the game directory for this test (keep it as backup). Download Dirt5MotionBlur-Standalone-v0.6 from the standalone GitHub Actions workflow, install Dirt5MotionBlur.addon64, and start the game with its normal TAA. Open ReShade's DIRT 5 Motion Blur tab. Start with shutter 1/150 s, intensity 150%, length 100%, 32 samples, depth rejection 50%. All five settings are live. Try 48–64 taps only after confirming performance.
 
 Do not install the standalone and DLSS addons together yet: both use D3D12 queue/barrier hooks, so simultaneous operation is not verified or supported. A guard checks the standard DLSS module filename. This version experimentally restores the existing motion-vector surface-ID shader and guarded instance-pose wheel recognition. Recognized wheels use a 35% rotational exposure and an independent 0.8%-of-height span cap, plus same-ID tap rejection. If instance data is unavailable or recognition fails, the ordinary Remake path remains. Native per-pixel camera/object velocity is reconstructed from the game's motion/depth/camera inputs.
 
@@ -25,3 +25,5 @@ V0.2 logs showed repeated isolated-submission rejection and successful staging i
 V0.4 retains the v0.3 scenery sampling and submission guards. The VRS activation workaround is still required; the precise failing staging condition has not been established. Wheel classification and build remain unverified. v0.3 rollback commit 53937127e72cacc7edb645c134c134de27a2f775.
 
 V0.5: continuous confidence blends wheel rotational sampling, span cap and surface rejection with the ordinary renderer. Removes the high-angle cutoff and softens motion residual rejection. This is spatial confidence blending, not temporal tracking; missing instance data can still produce a hard fallback. Adds exact input-stage rejection and relevant barrier diagnostics before/after VRS workaround without relaxing safety checks. V0.4 rollback 53961df7dcc5b1644163e0a6a2cfde51069f50cf. Build and gameplay pending.
+
+V0.6: accepts a completed whole-resource transition to NON_PIXEL_SHADER_RESOURCE anywhere in the recorded TAA list, not only the final barrier call. Rejects unknown, split-begin, aliased or incomplete states. Adds submitted-list barrier diagnostics; cross-list state is not yet used to authorize copies. No shader changes. Cold-start activation and compilation unverified. v0.5 rollback 1678f88910ac644efa6c703f2bc43dcf234647c2.
