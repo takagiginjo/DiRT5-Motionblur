@@ -1,0 +1,75 @@
+name: Build DiRT 5 DLSS Companion Pair
+on:
+  workflow_dispatch:
+  push:
+    branches: [experiment/dlss-companion]
+    paths:
+      - 'standalone/**'
+      - 'companion/**'
+      - '.github/workflows/dlss-companion.yml'
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Fetch build dependencies
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch v6.8.0 --recurse-submodules --shallow-submodules https://github.com/crosire/reshade.git "$env:RUNNER_TEMP/reshade"
+          if ($LASTEXITCODE) { throw 'ReShade clone failed' }
+          git clone --depth 1 --branch v1.3.4 https://github.com/TsudaKageyu/minhook.git "$env:RUNNER_TEMP/minhook"
+          if ($LASTEXITCODE) { throw 'MinHook clone failed' }
+      - name: Build standalone addon
+        shell: pwsh
+        run: |
+          $sdk = "$env:RUNNER_TEMP/reshade"
+          $mh = "$env:RUNNER_TEMP/minhook"
+          $out = (New-Item -ItemType Directory -Force build/standalone).FullName
+          $dxc = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/dxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$dxc) {
+            $release = Invoke-RestMethod 'https://api.github.com/repos/microsoft/DirectXShaderCompiler/releases/tags/v1.8.2505.1'
+            $asset = $release.assets | Where-Object { $_.name -match '^dxc_.*\.zip$' } | Select-Object -First 1
+            if (!$asset) { throw 'DXC Windows package missing' }
+            Invoke-WebRequest $asset.browser_download_url -OutFile "$env:RUNNER_TEMP/dxc.zip"
+            Expand-Archive "$env:RUNNER_TEMP/dxc.zip" "$env:RUNNER_TEMP/dxc" -Force
+            $dxc = Get-ChildItem "$env:RUNNER_TEMP/dxc" -Recurse -Filter dxc.exe | Where-Object { $_.FullName -match 'x64' } | Select-Object -First 1
+          }
+          if (!$dxc) { throw 'DXC not found' }
+          & $dxc.FullName -T cs_6_0 -E main -O3 -WX -Fh "$out/prepare.inc" -Vn kPrepareCS standalone/prepare.hlsl
+          if ($LASTEXITCODE) { throw 'Prepare HLSL compile failed' }
+          & $dxc.FullName -T cs_6_0 -E main -O3 -WX -Fh "$out/pack.inc" -Vn kPackCS standalone/pack.hlsl
+          if ($LASTEXITCODE) { throw 'Remake HLSL compile failed' }
+          & $dxc.FullName -T ps_6_0 -E main -O3 -WX -Fh "$out/motion-id.inc" -Vn kMotionIdPS standalone/motion-id.hlsl
+          if ($LASTEXITCODE) { throw 'Motion ID HLSL compile failed' }
+          & $dxc.FullName -T cs_6_0 -E main -O3 -WX -Fh "$out/capture-motion.inc" -Vn kCaptureMotionCS standalone/capture-motion.hlsl
+          if ($LASTEXITCODE) { throw 'Motion capture HLSL compile failed' }
+          $objects = foreach ($source in @('buffer','hook','trampoline','hde/hde64')) {
+            $obj = Join-Path $out "$(Split-Path -Leaf $source).obj"
+            & cl.exe /nologo /TC /O2 /MT /DNDEBUG "/Fo:$obj" /c "$mh/src/$source.c" | Out-Host
+            if ($LASTEXITCODE) { throw "MinHook build failed: $source" }
+            $obj
+          }
+          & cl.exe /nologo /std:c++20 /EHsc /O2 /MT /W3 /DNDEBUG /DWIN32_LEAN_AND_MEAN /DNOMINMAX "/I$sdk" "/I$sdk/deps/imgui" "/I$out" "/I$mh/include" "/Fo:$out/addon.obj" /LD standalone/addon.cpp $objects d3d12.lib dxgi.lib user32.lib advapi32.lib /link /MACHINE:X64 "/OUT:$out/Dirt5MotionBlur.addon64"
+          if ($LASTEXITCODE) { throw 'Standalone addon build failed' }
+      - name: Build optional DLSS companion
+        shell: pwsh
+        run: |
+          $sdk = "$env:RUNNER_TEMP/reshade"
+          $out = (Resolve-Path build/standalone).Path
+          $ngx = "$env:RUNNER_TEMP/DLSS"
+          git clone --depth 1 --branch v310.9.16 https://github.com/NVIDIA/DLSS.git $ngx
+          if ($LASTEXITCODE) { throw 'NGX clone failed' }
+          $lib = (Get-ChildItem "$ngx/lib/Windows_x86_64" -Recurse -Filter nvsdk_ngx_s.lib | Select-Object -First 1).FullName
+          if (!$lib) { throw 'NGX x64 library not found' }
+          & cl.exe /nologo /std:c++20 /EHsc /O2 /MT /W3 /DNDEBUG /DWIN32_LEAN_AND_MEAN /DNOMINMAX "/I$sdk" "/I$sdk/deps/imgui" "/external:I$ngx/include" /external:W0 "/Fo:$out/companion.obj" /LD companion/addon.cpp $lib d3d12.lib advapi32.lib user32.lib /link /MACHINE:X64 "/OUT:$out/Dirt5DLSSCompanion.addon64"
+          if ($LASTEXITCODE) { throw 'Companion compilation failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Dirt5-DLSS-Companion-v0.1-Core-v0.12
+          path: |
+            build/standalone/Dirt5MotionBlur.addon64
+            build/standalone/Dirt5DLSSCompanion.addon64
+          if-no-files-found: error
