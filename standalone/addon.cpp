@@ -124,6 +124,7 @@ struct Transition {
     resource_usage after{};
     D3D12_RESOURCE_BARRIER_FLAGS flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
     bool whole_resource = false;
+    UINT subresource = UINT_MAX;
 };
 struct __declspec(uuid("9E2C17C1-368F-4526-B70B-351D5BA7C610")) ListData {
     pipeline_layout layout{};
@@ -191,7 +192,7 @@ void LoadSettings() {
     load("Rejection",motion_blur_rejection,0,100);
 }
 void DrawSettings(effect_runtime*) {
-    ImGui::TextUnformatted("DIRT 5 Motion Blur v0.7 - standalone Remake renderer");
+    ImGui::TextUnformatted("DIRT 5 Motion Blur v0.8 - standalone Remake renderer");
     ImGui::TextUnformatted("Stock TAA; no DLSS or NVIDIA runtime required.");
     if (OtherAddonPresent()) ImGui::TextUnformatted("Remove Dirt5DLSS.addon64 before using this experimental build.");
     int exposure=motion_blur.load();
@@ -246,9 +247,33 @@ struct ObservedBarriers {
     std::vector<D3D12_RESOURCE_BARRIER> barriers;
 };
 thread_local ObservedBarriers observed_barriers;
+// Narrow cold-start fallback: explicitly initialized, non-simultaneous
+// motion textures that have never been observed changing state.
+// Recording order cannot establish a new state across worker lists,
+// but any recorded transition can conservatively invalidate this proof.
+std::mutex initial_motion_mutex;
+std::unordered_set<uint64_t> initial_motion_readable;
+std::unordered_set<uint64_t> initial_motion_reported;
 
 void STDMETHODCALLTYPE ExecuteHook(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists);
 void STDMETHODCALLTYPE BarrierHook(ID3D12GraphicsCommandList* list, UINT count, const D3D12_RESOURCE_BARRIER* barriers) {
+    {
+        const std::scoped_lock lock(initial_motion_mutex);
+        if(!initial_motion_readable.empty()){
+            for(UINT i=0;i<count;++i){
+                const auto& b=barriers[i];
+                if(b.Type==D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
+                    initial_motion_readable.erase(reinterpret_cast<uintptr_t>(b.Transition.pResource));
+                else if(b.Type==D3D12_RESOURCE_BARRIER_TYPE_ALIASING){
+                    if(!b.Aliasing.pResourceBefore || !b.Aliasing.pResourceAfter)initial_motion_readable.clear();
+                    else {
+                        initial_motion_readable.erase(reinterpret_cast<uintptr_t>(b.Aliasing.pResourceBefore));
+                        initial_motion_readable.erase(reinterpret_cast<uintptr_t>(b.Aliasing.pResourceAfter));
+                    }
+                }
+            }
+        }
+    }
     original_barrier(list, count, barriers);
     observed_barriers.list = list;
     observed_barriers.barriers.clear();
@@ -324,16 +349,35 @@ void ResetList(command_list* cmd) {
     if (auto* list = Data<ListData>(cmd)) *list = {};
 }
 
-void InitResource(device* dev, const resource_desc&, const subresource_data*, resource_usage, resource image) {
+void InitResource(device* dev, const resource_desc&, const subresource_data*, resource_usage initial, resource image) {
     if (auto* data = Data<DeviceData>(dev)) {
         const std::scoped_lock lock(data->mutex);
         data->generations[image.handle] = ++data->next_generation;
+        if(image.handle && native_barrier_hook_ready.load()){
+            auto* native=Native<ID3D12Resource>(image);
+            const auto desc=native->GetDesc();
+            if(desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+               desc.Format==DXGI_FORMAT_R16G16B16A16_FLOAT && desc.MipLevels==1 &&
+               desc.DepthOrArraySize==1 && desc.SampleDesc.Count==1 &&
+               !(desc.Flags&D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS)){
+                const std::scoped_lock state_lock(initial_motion_mutex);
+                initial_motion_readable.erase(image.handle);
+                initial_motion_reported.erase(image.handle);
+                if(initial==resource_usage::shader_resource_non_pixel)
+                    initial_motion_readable.insert(image.handle);
+            }
+        }
     }
 }
 void DestroyResource(device* dev, resource image) {
     if (auto* data = Data<DeviceData>(dev)) {
         const std::scoped_lock lock(data->mutex);
         data->generations.erase(image.handle);
+        {
+            const std::scoped_lock state_lock(initial_motion_mutex);
+            initial_motion_readable.erase(image.handle);
+            initial_motion_reported.erase(image.handle);
+        }
         for (auto& [queue, trace] : data->trace_queues) trace.uploads.erase(image.handle);
     }
 }
@@ -975,7 +1019,7 @@ void Barriers(command_list* cmd, uint32_t count, const resource* images,
             continue;
         }
         const Transition transition{images[i], before[i], after[i], native.Flags,
-            native.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES};
+            native.Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, native.Transition.Subresource};
         if (i < list->barrier_count) list->barriers[i] = transition;
         list->native_transitions.push_back(transition);
     }
@@ -1029,14 +1073,23 @@ std::shared_ptr<dirt5::Frame> StageFrame(DeviceData& data, const ListData& list,
         for(auto it=list.native_transitions.rbegin();it!=list.native_transitions.rend();++it){
             if(!it->image.handle)return false;
             if(it->image!=motion.image)continue;
-            return it->whole_resource && it->after==resource_usage::shader_resource_non_pixel &&
+            return (it->whole_resource || it->subresource==0) && it->after==resource_usage::shader_resource_non_pixel &&
                 (it->flags==D3D12_RESOURCE_BARRIER_FLAG_NONE || it->flags==D3D12_RESOURCE_BARRIER_FLAG_END_ONLY);
         }
         return false;
     };
+    // No state guess for COMMON, combined read flags, or unseen creation.
+    // The native hook invalidates this proof before any game transition.
+    bool initial_motion=false;
+    if(!legacy_motion && !alternative_motion()){
+        const std::scoped_lock state_lock(initial_motion_mutex);
+        initial_motion=initial_motion_readable.contains(motion.image.handle);
+        if(initial_motion && initial_motion_reported.insert(motion.image.handle).second)
+            reshade::log::message(reshade::log::level::info,"[Dirt5MotionBlur] Cold-start candidate: explicitly initialized motion SRV with no observed game transition.");
+    }
     const char* stage_reason=nullptr;
     if (!has_input_transition(color.image, resource_usage::unordered_access, D3D12_RESOURCE_BARRIER_FLAG_NONE)) stage_reason="color barrier";
-    else if (!legacy_motion && !alternative_motion()) stage_reason="motion state not proven";
+    else if (!legacy_motion && !alternative_motion()  ) stage_reason="motion state not proven";
     else if (depth.type != descriptor_type::texture_shader_resource_view || depth.view.format != format::r32_float_x8_uint) stage_reason="depth view";
     else if (motion.type != descriptor_type::texture_shader_resource_view || motion.view.format != format::r16g16b16a16_float) stage_reason="motion view";
     else if (!IsTexture(Native<ID3D12Resource>(depth.image), DXGI_FORMAT_R32G8X24_TYPELESS) ||
@@ -1308,7 +1361,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon,HMODULE reshade_mo
     enable_blur=true;
     Events<true>();
     reshade::register_overlay(kSettingsTab,DrawSettings);
-    reshade::log::message(reshade::log::level::info,"[Dirt5MotionBlur] Standalone v0.7 initialized; no NGX, stock TAA retained.");
+    reshade::log::message(reshade::log::level::info,"[Dirt5MotionBlur] Standalone v0.8 initialized; no NGX, stock TAA retained.");
     return true;
 }
 extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon,HMODULE reshade_module) {
