@@ -104,7 +104,7 @@ jobs:
           if ($LASTEXITCODE) { throw 'Companion compilation failed' }
       - uses: actions/upload-artifact@v4
         with:
-          name: Dirt5-DLSS-Companion-v0.2-Core-v0.14-CAS
+          name: Dirt5-DLSS-Companion-v0.2-Core-v0.15-ThinGeometry
           path: |
             build/standalone/Dirt5MotionBlur.addon64
             build/standalone/Dirt5DLSSCompanion.addon64
