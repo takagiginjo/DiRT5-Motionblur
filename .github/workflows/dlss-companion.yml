@@ -62,8 +62,9 @@ jobs:
           $ngx = "$env:RUNNER_TEMP/DLSS"
           git clone --depth 1 --branch v310.9.16 https://github.com/NVIDIA/DLSS.git $ngx
           if ($LASTEXITCODE) { throw 'NGX clone failed' }
-          $lib = (Get-ChildItem "$ngx/lib/Windows_x86_64" -Recurse -Filter nvsdk_ngx_s.lib | Select-Object -First 1).FullName
-          if (!$lib) { throw 'NGX x64 library not found' }
+          $lib = Join-Path $ngx "lib/Windows_x86_64/x64/nvsdk_ngx_s.lib"
+          if (!(Test-Path -LiteralPath $lib -PathType Leaf)) { throw "Expected NGX x64 library missing: $lib" }
+          Write-Host "Linking NGX library: $lib"
           & cl.exe /nologo /std:c++20 /EHsc /O2 /MT /W3 /DNDEBUG /DWIN32_LEAN_AND_MEAN /DNOMINMAX "/I$sdk" "/I$sdk/deps/imgui" "/external:I$ngx/include" /external:W0 "/Fo:$out/companion.obj" /LD companion/addon.cpp $lib d3d12.lib advapi32.lib user32.lib /link /MACHINE:X64 "/OUT:$out/Dirt5DLSSCompanion.addon64"
           if ($LASTEXITCODE) { throw 'Companion compilation failed' }
       - uses: actions/upload-artifact@v4
