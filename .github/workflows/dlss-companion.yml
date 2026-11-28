@@ -46,6 +46,41 @@ jobs:
           if ($LASTEXITCODE) { throw 'Motion ID HLSL compile failed' }
           & $dxc.FullName -T cs_6_0 -E main -O3 -WX -Fh "$out/capture-motion.inc" -Vn kCaptureMotionCS standalone/capture-motion.hlsl
           if ($LASTEXITCODE) { throw 'Motion capture HLSL compile failed' }
+          # Recover native sharpening inputs even when an older workflow is used.
+          $nativeRef = 'adf8e9647e949a93a710251ef225f610f97ab0a8'
+          $nativePaths = @('tools/assemble-native.cpp')
+          foreach ($hash in @('41177900','8507BAFD','984E7E8B','70615BEB')) {
+              $nativePaths += "shaders/native/$hash.ll"
+              $nativePaths += "shaders/native/$hash.cso"
+          }
+          $missing = @($nativePaths | Where-Object { !(Test-Path -LiteralPath (Join-Path $PWD.Path $_) -PathType Leaf) })
+          if ($missing.Count -gt 0) {
+              Write-Host 'Restoring native sharpening assets from pinned fix-8 commit...'
+              & git -C $PWD.Path fetch --no-tags --depth=1 origin $nativeRef
+              if ($LASTEXITCODE -ne 0) { throw 'Could not fetch pinned fix-8 commit. Ensure the repository checkout has access to origin.' }
+              & git -C $PWD.Path restore "--source=$nativeRef" --worktree -- $nativePaths
+              if ($LASTEXITCODE -ne 0) { throw 'Could not restore native sharpening source files.' }
+          }
+          foreach ($path in $nativePaths) {
+              if (!(Test-Path -LiteralPath (Join-Path $PWD.Path $path) -PathType Leaf)) { throw "Missing native sharpening input: $path" }
+          }
+          
+          $dxcExe = $dxc.FullName
+          $dxcDll = Join-Path (Split-Path -Parent $dxcExe) 'dxcompiler.dll'
+          if (!(Test-Path $dxcDll)) { throw 'dxcompiler.dll is required beside dxc.exe' }
+          $headerDir = Join-Path $out 'dxc-headers'
+          New-Item -ItemType Directory -Force $headerDir | Out-Null
+          $header = Join-Path $headerDir 'dxcapi.h'
+          if (!(Test-Path $header)) {
+              Invoke-WebRequest 'https://raw.githubusercontent.com/microsoft/DirectXShaderCompiler/v1.8.2505.1/include/dxc/dxcapi.h' -OutFile $header
+          }
+          $assembler = Join-Path $out 'assemble-native.exe'
+          & cl.exe /nologo /std:c++20 /EHsc /O2 /MT /DNOMINMAX "/I$headerDir" "/Fo:$out\assemble-native.obj" "/Fe:$assembler" (Join-Path $PWD.Path 'tools/assemble-native.cpp')
+          if ($LASTEXITCODE -ne 0) { throw 'DXIL assembler helper build failed' }
+          foreach ($hash in @('41177900','8507BAFD','984E7E8B','70615BEB')) {
+              & $assembler $dxcDll (Join-Path $PWD.Path "shaders/native/$hash.ll") (Join-Path $PWD.Path "shaders/native/$hash.cso") (Join-Path $out "native-$hash.inc")
+              if ($LASTEXITCODE -ne 0) { throw "DXIL patch validation failed for $hash" }
+          }
           $objects = foreach ($source in @('buffer','hook','trampoline','hde/hde64')) {
             $obj = Join-Path $out "$(Split-Path -Leaf $source).obj"
             & cl.exe /nologo /TC /O2 /MT /DNDEBUG "/Fo:$obj" /c "$mh/src/$source.c" | Out-Host
@@ -69,7 +104,7 @@ jobs:
           if ($LASTEXITCODE) { throw 'Companion compilation failed' }
       - uses: actions/upload-artifact@v4
         with:
-          name: Dirt5-DLSS-Companion-v0.2-Core-v0.13
+          name: Dirt5-DLSS-Companion-v0.2-Core-v0.14-CAS
           path: |
             build/standalone/Dirt5MotionBlur.addon64
             build/standalone/Dirt5DLSSCompanion.addon64
