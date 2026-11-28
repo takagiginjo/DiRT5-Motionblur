@@ -358,7 +358,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
     [branch]
     if (BlurScale > 0.0) {
         const uint2 renderSize = uint2(RenderWidth, RenderHeight);
-        const bool upscaled = any(sourceSize > renderSize);
+        const bool upscaled = any(sourceSize != renderSize);
         color = BlurScene((float2(pixel) + 0.5) / float2(historySize), int2(renderSize), color, upscaled);
     }
     HistoryColor[target] = clamp(color, 0.0, 65000.0);

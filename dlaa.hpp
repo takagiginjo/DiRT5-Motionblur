@@ -281,12 +281,14 @@ public:
     bool RunBlur(ID3D12CommandQueue* queue, ExecuteLists execute, const std::shared_ptr<Frame>& frame,
                  Rect render, Rect history, float blur_scale, bool instances_readable, float blur_length) {
         if (disabled_ || blur_failed_ || !fence_ || blur_scale <= 0.0f) return false;
-        // First experiment only supports matching render/history extents.
-        if (render.size != history.size) return false;
+        // Stock TAA history is already reconstructed to output resolution.
+        if (!render.Fits(frame->staging->motion_size) || !render.Fits(frame->staging->color_size) ||
+            !render.Fits(Size(frame->depth.Get())) || !history.Fits(Size(frame->history.Get()))) return false;
         Prune();
         if (!blur_initialized_) {
             if (!InitializeGraphics(blur_slots_)) { blur_failed_ = true; return false; }
             blur_initialized_ = true;
+            reshade::log::message(reshade::log::level::info, "[Dirt5DLAA] Independent stock-TAA blur GPU pipeline initialized (no NGX).");
         }
         EvalSlot* selected = nullptr;
         const auto completed = fence_->GetCompletedValue();
@@ -297,7 +299,8 @@ public:
         auto& slot = *selected;
         constexpr auto state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         constexpr auto flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        if (!slot.output || Size(slot.output.Get()) != history.size || !slot.color || !slot.depth || !slot.motion) {
+        if (!slot.output || Size(slot.output.Get()) != history.size ||
+            Size(slot.color.Get()) != render.size || Size(slot.depth.Get()) != render.size || Size(slot.motion.Get()) != render.size) {
             if (!Texture(device_.Get(), DXGI_FORMAT_R16G16_FLOAT, state, flags, slot.motion.ReleaseAndGetAddressOf(), render.size) ||
                 !Texture(device_.Get(), DXGI_FORMAT_R32_FLOAT, state, flags, slot.depth.ReleaseAndGetAddressOf(), render.size) ||
                 !Texture(device_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, state, flags, slot.color.ReleaseAndGetAddressOf(), render.size) ||
