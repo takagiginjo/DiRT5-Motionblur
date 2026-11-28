@@ -48,7 +48,10 @@ enum Input {
     kComposite0, kComposite1, kInstances, kBindingCount,
 };
 constexpr uint32_t kTaaMask = (1u << kComposite0) - 1;
+enum class RestoreKind : uint8_t { Unsupported, Table, Cbv, Constants };
 struct Layout {
+    std::array<RestoreKind, kMaxRootParameters> restore_kind{};
+    std::array<uint32_t, kMaxRootParameters> constant_count{};
     std::array<Binding, kBindingCount> bindings{};
     uint32_t parameter_count = 0;
     uint32_t found = 0;
@@ -132,6 +135,7 @@ struct __declspec(uuid("9E2C17C1-368F-4526-B70B-351D5BA7C610")) ListData {
     pipeline_layout graphics_layout{};
     std::array<descriptor_table, kMaxRootParameters> graphics_tables{};
     bool taa = false;
+    pipeline taa_pso{};
     bool composite = false;
     std::array<Transition, 32> barriers{};
     uint32_t barrier_count = 0;
@@ -191,7 +195,7 @@ void LoadSettings() {
     load("Rejection",motion_blur_rejection,0,100);
 }
 void DrawSettings(effect_runtime*) {
-    ImGui::TextUnformatted("DIRT 5 Motion Blur v0.7 - standalone Remake renderer");
+    ImGui::TextUnformatted("DIRT 5 Motion Blur v0.10-experimental - standalone Remake renderer");
     ImGui::TextUnformatted("Stock TAA; no DLSS or NVIDIA runtime required.");
     if (OtherAddonPresent()) ImGui::TextUnformatted("Remove Dirt5DLSS.addon64 before using this experimental build.");
     int exposure=motion_blur.load();
@@ -247,6 +251,61 @@ struct ObservedBarriers {
 };
 thread_local ObservedBarriers observed_barriers;
 
+// Track only native game lists registered by ReShade. Do not change heaps.
+struct NativeParam {
+    D3D12_GPU_DESCRIPTOR_HANDLE table{};
+    D3D12_GPU_VIRTUAL_ADDRESS cbv=0;
+    std::array<UINT,64> constants{};
+    uint64_t written=0;
+};
+struct NativeCompute {
+    ID3D12RootSignature* root=nullptr;
+    ID3D12PipelineState* pso=nullptr;
+    std::array<NativeParam,kMaxRootParameters> params{};
+};
+std::mutex compute_mutex;
+std::unordered_map<ID3D12GraphicsCommandList*,NativeCompute> compute_states;
+std::atomic_bool capture_hooks_ready{false};
+void* capture_targets[7]{};
+using SetPsoFn=void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*,ID3D12PipelineState*);
+using SetHeapsFn=void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*,UINT,ID3D12DescriptorHeap* const*);
+using SetRootFn=void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*,ID3D12RootSignature*);
+using SetTableFn=void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*,UINT,D3D12_GPU_DESCRIPTOR_HANDLE);
+using SetCbvFn=void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*,UINT,D3D12_GPU_VIRTUAL_ADDRESS);
+using SetConstantFn=void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*,UINT,UINT,UINT);
+using SetConstantsFn=void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*,UINT,UINT,const void*,UINT);
+SetPsoFn real_pso=nullptr;SetHeapsFn real_heaps=nullptr;SetRootFn real_root=nullptr;
+SetTableFn real_table=nullptr;SetCbvFn real_cbv=nullptr;SetConstantFn real_constant=nullptr;SetConstantsFn real_constants=nullptr;
+template<class F> void WithCompute(ID3D12GraphicsCommandList* l,F&& f){
+    const std::scoped_lock lock(compute_mutex);
+    if(auto i=compute_states.find(l);i!=compute_states.end())f(i->second);
+}
+void STDMETHODCALLTYPE CapturePso(ID3D12GraphicsCommandList* l,ID3D12PipelineState* p){
+    real_pso(l,p);WithCompute(l,[&](auto& s){s.pso=p;});
+}
+void STDMETHODCALLTYPE CaptureHeaps(ID3D12GraphicsCommandList* l,UINT n,ID3D12DescriptorHeap* const* h){
+    real_heaps(l,n,h);WithCompute(l,[](auto& s){for(auto& p:s.params)p.table={};});
+}
+void STDMETHODCALLTYPE CaptureRoot(ID3D12GraphicsCommandList* l,ID3D12RootSignature* r){
+    real_root(l,r);WithCompute(l,[&](auto& s){if(s.root!=r){s.root=r;s.params={};}});
+}
+void STDMETHODCALLTYPE CaptureTable(ID3D12GraphicsCommandList* l,UINT i,D3D12_GPU_DESCRIPTOR_HANDLE v){
+    real_table(l,i,v);WithCompute(l,[&](auto& s){if(i<s.params.size())s.params[i].table=v;});
+}
+void STDMETHODCALLTYPE CaptureCbv(ID3D12GraphicsCommandList* l,UINT i,D3D12_GPU_VIRTUAL_ADDRESS v){
+    real_cbv(l,i,v);WithCompute(l,[&](auto& s){if(i<s.params.size())s.params[i].cbv=v;});
+}
+void STDMETHODCALLTYPE CaptureConstant(ID3D12GraphicsCommandList* l,UINT i,UINT v,UINT offset){
+    real_constant(l,i,v,offset);WithCompute(l,[&](auto& s){if(i<s.params.size()&&offset<64){
+        s.params[i].constants[offset]=v;s.params[i].written|=uint64_t(1)<<offset;}});
+}
+void STDMETHODCALLTYPE CaptureConstants(ID3D12GraphicsCommandList* l,UINT i,UINT n,const void* v,UINT offset){
+    real_constants(l,i,n,v,offset);WithCompute(l,[&](auto& s){if(i<s.params.size()&&v&&offset<=64&&n<=64-offset){
+        auto& p=s.params[i];std::memcpy(p.constants.data()+offset,v,n*sizeof(UINT));
+        for(UINT k=0;k<n;++k)p.written|=uint64_t(1)<<(offset+k);}});
+}
+
+
 void STDMETHODCALLTYPE ExecuteHook(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists);
 void STDMETHODCALLTYPE BarrierHook(ID3D12GraphicsCommandList* list, UINT count, const D3D12_RESOURCE_BARRIER* barriers) {
     original_barrier(list, count, barriers);
@@ -265,6 +324,15 @@ bool InstallHook(void* target, void* detour, void** original, void** installed) 
     }
     *installed = target;
     return true;
+}
+bool InstallCaptureHooks(void** table){
+    return InstallHook(table[25],reinterpret_cast<void*>(&CapturePso),reinterpret_cast<void**>(&real_pso),&capture_targets[0]) &&
+        InstallHook(table[28],reinterpret_cast<void*>(&CaptureHeaps),reinterpret_cast<void**>(&real_heaps),&capture_targets[1]) &&
+        InstallHook(table[29],reinterpret_cast<void*>(&CaptureRoot),reinterpret_cast<void**>(&real_root),&capture_targets[2]) &&
+        InstallHook(table[31],reinterpret_cast<void*>(&CaptureTable),reinterpret_cast<void**>(&real_table),&capture_targets[3]) &&
+        InstallHook(table[37],reinterpret_cast<void*>(&CaptureCbv),reinterpret_cast<void**>(&real_cbv),&capture_targets[4]) &&
+        InstallHook(table[33],reinterpret_cast<void*>(&CaptureConstant),reinterpret_cast<void**>(&real_constant),&capture_targets[5]) &&
+        InstallHook(table[35],reinterpret_cast<void*>(&CaptureConstants),reinterpret_cast<void**>(&real_constants),&capture_targets[6]);
 }
 template <class T, class H> T* Data(H* object) {
     return object->template get_private_data<T>();
@@ -295,7 +363,13 @@ void InitList(command_list* cmd) {
     CreateData<ListData>(cmd);
     if (enable_blur && cmd->get_native()) {
         // ID3D12GraphicsCommandList::ResourceBarrier in the COM vtable.
+        auto* native=reinterpret_cast<ID3D12GraphicsCommandList*>(static_cast<uintptr_t>(cmd->get_native()));
         auto** table = *reinterpret_cast<void***>(static_cast<uintptr_t>(cmd->get_native()));
+        if(InstallCaptureHooks(table)){
+            {const std::scoped_lock lock(compute_mutex);compute_states.try_emplace(native);}
+            if(!capture_hooks_ready.exchange(true))
+                reshade::log::message(reshade::log::level::info,"[Dirt5MotionBlur] Native compute-state capture hooks ready.");
+        }
         if (InstallHook(table[26], reinterpret_cast<void*>(&BarrierHook),
                         reinterpret_cast<void**>(&original_barrier), &barrier_target) &&
             !native_barrier_hook_ready.exchange(true)) {
@@ -303,7 +377,10 @@ void InitList(command_list* cmd) {
         }
     }
 }
-void DestroyList(command_list* cmd) { DeleteData<ListData>(cmd); }
+void DestroyList(command_list* cmd) {
+    {const std::scoped_lock lock(compute_mutex);compute_states.erase(reinterpret_cast<ID3D12GraphicsCommandList*>(static_cast<uintptr_t>(cmd->get_native())));}
+    DeleteData<ListData>(cmd);
+}
 void InitDlaaQueue(command_queue* queue) {
     if (!Data<DeviceData>(queue->get_device()) || !queue->get_native()) return;
     auto* native = reinterpret_cast<ID3D12CommandQueue*>(static_cast<uintptr_t>(queue->get_native()));
@@ -322,6 +399,7 @@ void InitDlaaQueue(command_queue* queue) {
 }
 void ResetList(command_list* cmd) {
     if (auto* list = Data<ListData>(cmd)) *list = {};
+    WithCompute(reinterpret_cast<ID3D12GraphicsCommandList*>(static_cast<uintptr_t>(cmd->get_native())),[](auto& s){s={};});
 }
 
 void InitResource(device* dev, const resource_desc&, const subresource_data*, resource_usage, resource image) {
@@ -636,7 +714,7 @@ void STDMETHODCALLTYPE ExecuteHook(ID3D12CommandQueue* queue, UINT count, ID3D12
                     ++trace.evaluated;
                     if(trace.evaluated<=10||trace.evaluated%600==0) {
                         char line[180];
-                        std::snprintf(line,sizeof(line),"[Dirt5MotionBlur] Standalone Remake blur submitted #%u; clean TAA history restored.",trace.evaluated);
+                        std::snprintf(line,sizeof(line),"[Dirt5MotionBlur] Standalone Remake blur submitted #%u; clean TAA history restored; motion=%s.",trace.evaluated,ready.frame->shader_captured?"TAA-shader-capture":"staged-copy");
                         reshade::log::message(reshade::log::level::info,line);
                     }
                 }
@@ -793,6 +871,18 @@ Layout ResolveLayout(uint32_t count, const pipeline_layout_param* params) {
     };
     for (uint32_t i = 0; i < count && i < kMaxRootParameters; ++i) {
         const auto& param = params[i];
+        if(param.type==pipeline_layout_param_type::descriptor_table || param.type==pipeline_layout_param_type::descriptor_table_with_flags)
+            result.restore_kind[i]=RestoreKind::Table;
+        else if(param.type==pipeline_layout_param_type::push_descriptors && param.push_descriptors.type==descriptor_type::constant_buffer && param.push_descriptors.count==1)
+            result.restore_kind[i]=RestoreKind::Cbv;
+        else if(param.type==pipeline_layout_param_type::push_descriptors_with_ranges_and_flags &&
+            param.descriptor_table_with_flags.count==1 &&
+            param.descriptor_table_with_flags.ranges[0].type==descriptor_type::constant_buffer &&
+            param.descriptor_table_with_flags.ranges[0].count==1)
+            result.restore_kind[i]=RestoreKind::Cbv;
+        else if(param.type==pipeline_layout_param_type::push_constants){
+            result.restore_kind[i]=RestoreKind::Constants;result.constant_count[i]=param.push_constants.count;
+        }
         if (param.type == pipeline_layout_param_type::push_descriptors) {
             match(i, param.push_descriptors, true);
         } else if (param.type == pipeline_layout_param_type::descriptor_table) {
@@ -900,7 +990,7 @@ void BindPipeline(command_list* cmd, pipeline_stage stages, pipeline pso) {
     if (!list) return;
     auto* data = Data<DeviceData>(cmd->get_device());
     const std::scoped_lock lock(data->mutex);
-    if ((stages & pipeline_stage::compute_shader) != 0) list->taa = data->taa_pipelines.contains(pso.handle);
+    if ((stages & pipeline_stage::compute_shader) != 0) {list->taa = data->taa_pipelines.contains(pso.handle);list->taa_pso=pso;}
     if (enable_blur && (stages & pipeline_stage::pixel_shader) != 0) {
         list->composite = data->composite_pipelines.contains(pso.handle);
     }
@@ -1007,6 +1097,68 @@ bool IsTexture(ID3D12Resource* image, DXGI_FORMAT format) {
         desc.DepthOrArraySize == 1 && desc.SampleDesc.Count == 1;
 }
 
+// Return a reason without recording commands unless the entire original
+// compute root state is available. The existing GPU heap remains bound.
+const char* CaptureMotionAtTaa(DeviceData& data,const ListData& list,ID3D12GraphicsCommandList* native,
+                               dirt5::Frame& frame,ID3D12Resource* source){
+    if(!capture_hooks_ready.load())return "compute hooks unavailable";
+    const auto known=data.layouts.find(list.layout.handle);
+    if(known==data.layouts.end())return "unknown compute layout";
+    const auto& layout=known->second;
+    if(!layout.parameter_count || layout.parameter_count>kMaxRootParameters)return "root parameter count";
+    NativeCompute state;bool found=false;
+    WithCompute(native,[&](auto& s){state=s;found=true;});
+    if(!found || !state.root || !state.pso ||
+       reinterpret_cast<uintptr_t>(state.root)!=list.layout.handle ||
+       reinterpret_cast<uintptr_t>(state.pso)!=list.taa_pso.handle)return "native root or PSO mismatch";
+    for(UINT i=0;i<layout.parameter_count;++i){
+        const auto& p=state.params[i];
+        switch(layout.restore_kind[i]){
+        case RestoreKind::Table:if(!p.table.ptr)return "untracked root table";break;
+        case RestoreKind::Cbv:if(!p.cbv)return "untracked root CBV";break;
+        case RestoreKind::Constants:{
+            const UINT n=layout.constant_count[i];
+            if(!n||n>64)return "unsupported root constants";
+            const uint64_t mask=n==64?~uint64_t(0):(uint64_t(1)<<n)-1;
+            if((p.written&mask)!=mask)return "untracked root constants";break;
+        }
+        default:return "unsupported root parameter";
+        }
+    }
+    const auto binding=layout.bindings[kMotion];
+    if(binding.param>=layout.parameter_count || layout.restore_kind[binding.param]!=RestoreKind::Table)return "motion root binding";
+    dirt5::ComPtr<ID3D12Device> dev;
+    if(FAILED(native->GetDevice(IID_PPV_ARGS(&dev))))return "capture device";
+    auto& s=*frame.staging;
+    if(!dirt5::InitMotionCapture(dev.Get(),s))return "capture pipeline or buffer creation";
+    D3D12_GPU_DESCRIPTOR_HANDLE srv=state.params[binding.param].table;
+    srv.ptr+=UINT64(binding.offset)*dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    // Use the actual game descriptor in its already-bound heap. Native TAA
+    // uses this SRV immediately afterward, so no game resource barrier is added.
+    frame.capture_source=source;
+    native->SetComputeRootSignature(s.capture_root.Get());
+    native->SetPipelineState(s.capture_pso.Get());
+    native->SetComputeRootDescriptorTable(0,srv);
+    native->SetComputeRootUnorderedAccessView(1,s.capture_buffer->GetGPUVirtualAddress());
+    const UINT settings[]{s.motion_size.width,s.motion_size.height,s.capture_footprint.Footprint.RowPitch};
+    native->SetComputeRoot32BitConstants(2,3,settings,0);
+    dirt5::Dispatch(native,s.motion_size);
+    native->SetComputeRootSignature(state.root);
+    native->SetPipelineState(state.pso);
+    for(UINT i=0;i<layout.parameter_count;++i){
+        const auto& p=state.params[i];
+        switch(layout.restore_kind[i]){
+        case RestoreKind::Table:native->SetComputeRootDescriptorTable(i,p.table);break;
+        case RestoreKind::Cbv:native->SetComputeRootConstantBufferView(i,p.cbv);break;
+        case RestoreKind::Constants:native->SetComputeRoot32BitConstants(i,layout.constant_count[i],p.constants.data(),0);break;
+        default:break;
+        }
+    }
+    dirt5::FinishMotionCapture(native,s);
+    frame.shader_captured=true;
+    return nullptr;
+}
+
 std::shared_ptr<dirt5::Frame> StageFrame(DeviceData& data, const ListData& list,
                                        ID3D12GraphicsCommandList* native, const Slot& color,
                                        const Slot& depth, const Slot& motion, const Slot& history,
@@ -1034,14 +1186,17 @@ std::shared_ptr<dirt5::Frame> StageFrame(DeviceData& data, const ListData& list,
         }
         return false;
     };
+    const bool use_shader_capture=!legacy_motion&&!alternative_motion();
     const char* stage_reason=nullptr;
     if (!has_input_transition(color.image, resource_usage::unordered_access, D3D12_RESOURCE_BARRIER_FLAG_NONE)) stage_reason="color barrier";
-    else if (!legacy_motion && !alternative_motion()) stage_reason="motion state not proven";
     else if (depth.type != descriptor_type::texture_shader_resource_view || depth.view.format != format::r32_float_x8_uint) stage_reason="depth view";
     else if (motion.type != descriptor_type::texture_shader_resource_view || motion.view.format != format::r16g16b16a16_float) stage_reason="motion view";
     else if (!IsTexture(Native<ID3D12Resource>(depth.image), DXGI_FORMAT_R32G8X24_TYPELESS) ||
         (Native<ID3D12Resource>(depth.image)->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0) stage_reason="depth resource";
     else if (!IsTexture(Native<ID3D12Resource>(motion.image), DXGI_FORMAT_R16G16B16A16_FLOAT)) stage_reason="motion resource";
+    else if (use_shader_capture && (motion.view.type!=resource_view_type::texture_2d ||
+        motion.view.texture.first_level!=0 ||
+        (motion.view.texture.levels!=1&&motion.view.texture.levels!=UINT32_MAX))) stage_reason="capture motion view";
     else if (!data.generations.contains(batch.buffer.handle) || !data.generations.contains(view.buffer.handle)) stage_reason="constant generation";
     else if (((batch.offset | view.offset) % D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT) != 0) stage_reason="constant alignment";
     if(stage_reason){
@@ -1103,8 +1258,20 @@ std::shared_ptr<dirt5::Frame> StageFrame(DeviceData& data, const ListData& list,
             frame->instance_count = 98304;
         }
     }
+    if(use_shader_capture){
+        const char* failure=CaptureMotionAtTaa(data,list,native,*frame,Native<ID3D12Resource>(motion.image));
+        if(failure){
+            if(data.matches<=10||data.matches%600==0){
+                char line[240];std::snprintf(line,sizeof(line),"[Dirt5MotionBlur] TAA capture rejected: %s.",failure);
+                reshade::log::message(reshade::log::level::info,line);
+            }
+            return {};
+        }
+        if(data.matches<=10||data.matches%600==0)
+            reshade::log::message(reshade::log::level::info,"[Dirt5MotionBlur] Motion snapshot recorded at TAA; native compute state restored.");
+    }
     dirt5::CopyInput(native, Native<ID3D12Resource>(color.image), frame->staging->color.Get());
-    dirt5::CopyInput(native, Native<ID3D12Resource>(motion.image), frame->staging->motion.Get());
+    if(!use_shader_capture)dirt5::CopyInput(native, Native<ID3D12Resource>(motion.image), frame->staging->motion.Get());
     return frame;
 }
 
@@ -1308,7 +1475,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon,HMODULE reshade_mo
     enable_blur=true;
     Events<true>();
     reshade::register_overlay(kSettingsTab,DrawSettings);
-    reshade::log::message(reshade::log::level::info,"[Dirt5MotionBlur] Standalone v0.7 initialized; no NGX, stock TAA retained.");
+    reshade::log::message(reshade::log::level::info,"[Dirt5MotionBlur] Standalone v0.10-experimental initialized; no NGX, stock TAA retained.");
     return true;
 }
 extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon,HMODULE reshade_module) {
@@ -1316,7 +1483,10 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon,HMODULE reshade_
     Events<false>();
     if(enable_blur){
         native_queue_hook_ready.store(false);native_barrier_hook_ready.store(false);
+        capture_hooks_ready.store(false);
         MH_Uninitialize();execute_target=barrier_target=nullptr;
+        for(auto& target:capture_targets)target=nullptr;
+        {const std::scoped_lock lock(compute_mutex);compute_states.clear();}
         pending.clear();
         const std::scoped_lock lock(submission_orders_mutex);
         submission_orders.clear();
