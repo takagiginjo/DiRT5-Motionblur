@@ -29,6 +29,7 @@ struct Context {
  bool initialized=false,failed=false,reset=true;
  UINT iw=0,ih=0,ow=0,oh=0;
  int model=-1;
+ UINT rejected_w=0,rejected_h=0,rejected_ow=0,rejected_oh=0;int rejected_model=-1;
  ~Context(){
   if(feature)NVSDK_NGX_D3D12_ReleaseFeature(feature);
   if(params)NVSDK_NGX_D3D12_DestroyParameters(params);
@@ -71,7 +72,13 @@ BOOL WINAPI ensure(void* v,ID3D12CommandQueue* queue,void (STDMETHODCALLTYPE* ex
    double dist=std::abs(double(iw)/a-1)+std::abs(double(ih)/b-1);
    if(dist<best){best=dist;quality=mode.q;key=mode.key;}
   }
-  if(quality==NVSDK_NGX_PerfQuality_Value_DLAA)return FALSE;
+  if(quality==NVSDK_NGX_PerfQuality_Value_DLAA){
+   if(x.rejected_w!=iw||x.rejected_h!=ih||x.rejected_ow!=ow||x.rejected_oh!=oh||x.rejected_model!=m){
+    char line[180];std::snprintf(line,sizeof(line),"[Dirt5DLSSCompanion] NGX unsupported input %ux%u -> %ux%u; standalone blur fallback.",iw,ih,ow,oh);log(line);
+    x.rejected_w=iw;x.rejected_h=ih;x.rejected_ow=ow;x.rejected_oh=oh;x.rejected_model=m;
+   }
+   return FALSE;
+  }
  }
  if(x.feature){NVSDK_NGX_D3D12_ReleaseFeature(x.feature);x.feature=nullptr;}
  ComPtr<ID3D12CommandAllocator> alloc;ComPtr<ID3D12GraphicsCommandList> list;ComPtr<ID3D12Fence> fence;
@@ -83,7 +90,10 @@ BOOL WINAPI ensure(void* v,ID3D12CommandQueue* queue,void (STDMETHODCALLTYPE* ex
  create.InFeatureCreateFlags=NVSDK_NGX_DLSS_Feature_Flags_IsHDR|NVSDK_NGX_DLSS_Feature_Flags_MVLowRes|NVSDK_NGX_DLSS_Feature_Flags_DepthInverted|NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
  x.params->Set(key,static_cast<unsigned>(presets[m]));
  auto result=NGX_D3D12_CREATE_DLSS_EXT(list.Get(),1,1,&x.feature,x.params,&create);
- if(NVSDK_NGX_FAILED(result)||FAILED(list->Close())){x.failed=true;return FALSE;}
+ if(NVSDK_NGX_FAILED(result)||FAILED(list->Close())){
+  char line[160];std::snprintf(line,sizeof(line),"[Dirt5DLSSCompanion] NGX creation failed (0x%08X); stock TAA fallback.",unsigned(result));log(line);
+  x.failed=true;return FALSE;
+ }
  // Creation is rare; wait once so temporary allocator/list cannot retire early.
  HANDLE event=CreateEventW(nullptr,FALSE,FALSE,nullptr);
  if(!event){x.failed=true;return FALSE;}
@@ -119,6 +129,6 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon,HMODULE reshade_mo
  wchar_t path[32768]{};GetModuleFileNameW(addon,path,32768);directory=path;auto slash=directory.find_last_of(L'\\');if(slash!=std::wstring::npos)directory.resize(slash);
  bool a=true;int p=0,s=0;reshade::get_config_value(nullptr,section,"Enabled",a);reshade::get_config_value(nullptr,section,"Preset",p);reshade::get_config_value(nullptr,section,"Sharpening",s);
  active.store(a);preset.store(std::clamp(p,0,5));sharp.store(std::clamp(s,0,100));
- reshade::register_overlay("DIRT 5 DLSS Companion",overlay);log("[Dirt5DLSSCompanion] v0.1 loaded; no game hooks.");return true;
+ reshade::register_overlay("DIRT 5 DLSS Companion",overlay);log("[Dirt5DLSSCompanion] v0.2 loaded; no game hooks.");return true;
 }
 extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon,HMODULE reshade_module){active.store(false);reshade::unregister_overlay("DIRT 5 DLSS Companion",overlay);reshade::unregister_addon(addon,reshade_module);}
