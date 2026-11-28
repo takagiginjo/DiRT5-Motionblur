@@ -168,9 +168,9 @@ void main(uint3 thread : SV_DispatchThreadID) {
         // Avoid interpolating a rejected surface into an accepted one near
         // motion/depth boundaries. Interior scenery keeps bilinear sampling.
         const int2 hp=clamp(int2(tap*float2(historySize)),int2(0,0),int2(historySize)-1);
-        const float3 linear=CleanHistory.SampleLevel(LinearClamp,tap,0.0);
-        const float3 point=CleanHistory.Load(int3(hp,0));
-        sum+=lerp(linear,point,rejection*smoothstep(0.15,0.65,boundary))*weight;
+        const float3 linearColor=CleanHistory.SampleLevel(LinearClamp,tap,0.0);
+        const float3 pointColor=CleanHistory.Load(int3(hp,0));
+        sum+=lerp(linearColor,pointColor,rejection*smoothstep(0.15,0.65,boundary))*weight;
         total+=weight;
     }
     const float3 filtered=total>1e-5?sum/total:center;
