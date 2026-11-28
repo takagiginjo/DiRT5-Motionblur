@@ -14,6 +14,7 @@
 
 #include "prepare.inc"
 #include "pack.inc"
+#include "capture-motion.inc"
 
 namespace dirt5 {
 using Microsoft::WRL::ComPtr;
@@ -71,11 +72,17 @@ inline bool Texture(ID3D12Device* device, DXGI_FORMAT format, D3D12_RESOURCE_STA
 struct Staging {
     ComPtr<ID3D12Resource> color, motion;
     Extent color_size, motion_size;
+    ComPtr<ID3D12Resource> capture_buffer;
+    ComPtr<ID3D12RootSignature> capture_root;
+    ComPtr<ID3D12PipelineState> capture_pso;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT capture_footprint{};
 };
 inline constexpr UINT kInstanceStride = 136;
 struct Frame {
     std::shared_ptr<Staging> staging;
     ComPtr<ID3D12Resource> depth, history, batch, view;
+    ComPtr<ID3D12Resource> capture_source;
+    bool shader_captured = false;
     UINT64 batch_offset = 0, view_offset = 0;
     ComPtr<ID3D12Resource> instances;
     UINT instance_count = 0;
@@ -87,6 +94,47 @@ inline void CopyInput(ID3D12GraphicsCommandList* list, ID3D12Resource* source, I
     list->CopyResource(dest, source);
     std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
     list->ResourceBarrier(1, &barrier);
+}
+
+inline bool InitMotionCapture(ID3D12Device* dev, Staging& s) {
+    if(s.capture_buffer && s.capture_root && s.capture_pso)return true;
+    s.capture_buffer.Reset();s.capture_root.Reset();s.capture_pso.Reset();
+    const auto texture=s.motion->GetDesc();
+    UINT64 bytes=0;
+    dev->GetCopyableFootprints(&texture,0,1,0,&s.capture_footprint,nullptr,nullptr,&bytes);
+    if(!bytes || bytes>UINT32_MAX || s.capture_footprint.Offset!=0)return false;
+    D3D12_DESCRIPTOR_RANGE srv{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,0,0,0};
+    D3D12_ROOT_PARAMETER params[3]{};
+    params[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[0].DescriptorTable={1,&srv};
+    params[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_UAV;
+    params[1].Descriptor={0,0};
+    params[2].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[2].Constants={0,0,3};
+    D3D12_ROOT_SIGNATURE_DESC root{3,params,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    ComPtr<ID3DBlob> blob;
+    if(FAILED(D3D12SerializeRootSignature(&root,D3D_ROOT_SIGNATURE_VERSION_1,&blob,nullptr)) ||
+       FAILED(dev->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),IID_PPV_ARGS(&s.capture_root))))return false;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
+    pso.pRootSignature=s.capture_root.Get();pso.CS={kCaptureMotionCS,sizeof(kCaptureMotionCS)};
+    if(FAILED(dev->CreateComputePipelineState(&pso,IID_PPV_ARGS(&s.capture_pso))))return false;
+    D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT,D3D12_CPU_PAGE_PROPERTY_UNKNOWN,D3D12_MEMORY_POOL_UNKNOWN,1,1};
+    D3D12_RESOURCE_DESC buffer{D3D12_RESOURCE_DIMENSION_BUFFER,0,bytes,1,1,1,DXGI_FORMAT_UNKNOWN,{1,0},
+        D3D12_TEXTURE_LAYOUT_ROW_MAJOR,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    return SUCCEEDED(dev->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&buffer,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,nullptr,IID_PPV_ARGS(&s.capture_buffer)));
+}
+
+inline void FinishMotionCapture(ID3D12GraphicsCommandList* list,Staging& s) {
+    auto b=Transition(s.capture_buffer.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list->ResourceBarrier(1,&b);
+    D3D12_TEXTURE_COPY_LOCATION src{},dst{};
+    src.pResource=s.capture_buffer.Get();src.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    src.PlacedFootprint=s.capture_footprint;
+    dst.pResource=s.motion.Get();dst.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    list->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
+    std::swap(b.Transition.StateBefore,b.Transition.StateAfter);
+    list->ResourceBarrier(1,&b);
 }
 
 using ExecuteLists = void (STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
