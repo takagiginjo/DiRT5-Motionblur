@@ -195,7 +195,7 @@ void LoadSettings() {
     load("Rejection",motion_blur_rejection,0,100);
 }
 void DrawSettings(effect_runtime*) {
-    ImGui::TextUnformatted("DIRT 5 Motion Blur v0.12-companion-core - standalone Remake renderer");
+    ImGui::TextUnformatted("DIRT 5 Motion Blur v0.13-companion-resize - standalone Remake renderer");
     ImGui::TextUnformatted("Stock TAA; no DLSS or NVIDIA runtime required.");
     if (OtherAddonPresent()) ImGui::TextUnformatted("Remove Dirt5DLSS.addon64 before using this experimental build.");
     int exposure=motion_blur.load();
@@ -709,8 +709,8 @@ void STDMETHODCALLTYPE ExecuteHook(ID3D12CommandQueue* queue, UINT count, ID3D12
                 submitted=trace.renderer->Run(queue,original_execute,ready.frame,ready.render,ready.history,
                     entry.history_post_state,count,lists,ready.instances_readable && serial == ready.submission_serial + 1,scale,float(motion_blur_length.load())/100.0f,
                     static_cast<UINT>(motion_blur_samples.load()),static_cast<UINT>(motion_blur_rejection.load()),ready.jitter_x,ready.jitter_y,reset);
-                if(!submitted) failure="standalone renderer or evaluation slot unavailable";
-                else {
+                if(!submitted && scale>0.0f) failure="standalone renderer or evaluation slot unavailable";
+                else if(submitted) {
                     ++trace.evaluated;
                     if(trace.evaluated<=10||trace.evaluated%600==0) {
                         char line[180];
@@ -1475,7 +1475,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon,HMODULE reshade_mo
     enable_blur=true;
     Events<true>();
     reshade::register_overlay(kSettingsTab,DrawSettings);
-    reshade::log::message(reshade::log::level::info,"[Dirt5MotionBlur] Standalone v0.12-companion-core initialized; no NGX, stock TAA retained.");
+    reshade::log::message(reshade::log::level::info,"[Dirt5MotionBlur] Standalone v0.13-companion-resize initialized; no NGX, stock TAA retained.");
     return true;
 }
 extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon,HMODULE reshade_module) {
