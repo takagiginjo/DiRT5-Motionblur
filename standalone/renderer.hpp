@@ -130,7 +130,7 @@ public:
     }
     bool Run(ID3D12CommandQueue* queue, ExecuteLists execute, const std::shared_ptr<Frame>& frame,
              Rect render, Rect history, D3D12_RESOURCE_STATES post_state,
-             UINT game_count, ID3D12CommandList* const* game_lists, float blur_scale, float blur_length, UINT samples, UINT rejection) {
+             UINT game_count, ID3D12CommandList* const* game_lists, bool instances_readable, float blur_scale, float blur_length, UINT samples, UINT rejection) {
         if (disabled_ || !fence_ || !frame || !game_count || !game_lists || blur_scale <= 0.0f) return false;
         if (!render.Fits(frame->staging->color_size) || !history.Fits(Size(frame->history.Get()))) return false;
         Prune();
@@ -145,7 +145,7 @@ public:
             disabled_ = true;
             return false;
         }
-        PopulateDescriptors(slot, *frame, false);
+        PopulateDescriptors(slot, *frame, instances_readable && frame->instances && frame->instance_count > 1);
         auto* list = slot.list.Get();
         auto* restore = slot.restore_list.Get();
         auto* staged_color = frame->staging->color.Get();
