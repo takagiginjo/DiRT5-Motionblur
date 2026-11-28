@@ -2,7 +2,7 @@ name: Build DiRT 5 Standalone Motion Blur
 on:
   workflow_dispatch:
   push:
-    branches: [experiment/taa-motion-capture]
+    branches: [experiment/anti-trailing]
     paths:
       - 'standalone/**'
       - '.github/workflows/standalone-motion-blur.yml'
@@ -55,6 +55,6 @@ jobs:
           if ($LASTEXITCODE) { throw 'Standalone addon build failed' }
       - uses: actions/upload-artifact@v4
         with:
-          name: Dirt5MotionBlur-Standalone-v0.10-taa-capture
+          name: Dirt5MotionBlur-Standalone-v0.11-anti-trailing
           path: build/standalone/Dirt5MotionBlur.addon64
           if-no-files-found: error
