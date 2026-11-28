@@ -190,7 +190,7 @@ void LoadSettings() {
     load("Rejection",motion_blur_rejection,0,100);
 }
 void DrawSettings(effect_runtime*) {
-    ImGui::TextUnformatted("DIRT 5 Motion Blur v0.1 - standalone Remake renderer");
+    ImGui::TextUnformatted("DIRT 5 Motion Blur v0.2 - standalone Remake renderer");
     ImGui::TextUnformatted("Stock TAA; no DLSS or NVIDIA runtime required.");
     if (OtherAddonPresent()) ImGui::TextUnformatted("Remove Dirt5DLSS.addon64 before using this experimental build.");
     int exposure=motion_blur.load();
@@ -1242,8 +1242,12 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon,HMODULE reshade_mo
     wchar_t exe[32768]{};
     GetModuleFileNameW(nullptr,exe,static_cast<DWORD>(std::size(exe)));
     const wchar_t* base=std::wcsrchr(exe,L'\\');base=base?base+1:exe;
-    if(_wcsicmp(base,L"DIRT5.exe")!=0 || OtherAddonPresent()){
-        reshade::log::message(reshade::log::level::warning,"[Dirt5MotionBlur] Unsupported executable or DLSS addon present; not loaded.");
+    if(_wcsicmp(base,L"DIRT5.exe")!=0 && _wcsicmp(base,L"game_release.exe")!=0){
+        reshade::log::message(reshade::log::level::warning,"[Dirt5MotionBlur] Unsupported executable; not loaded.");
+        reshade::unregister_addon(addon,reshade_module);return false;
+    }
+    if(OtherAddonPresent()){
+        reshade::log::message(reshade::log::level::warning,"[Dirt5MotionBlur] DLSS addon present; not loaded.");
         reshade::unregister_addon(addon,reshade_module);return false;
     }
     LoadSettings();
@@ -1251,7 +1255,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon,HMODULE reshade_mo
     enable_blur=true;
     Events<true>();
     reshade::register_overlay(kSettingsTab,DrawSettings);
-    reshade::log::message(reshade::log::level::info,"[Dirt5MotionBlur] Standalone v0.1 initialized; no NGX, stock TAA retained.");
+    reshade::log::message(reshade::log::level::info,"[Dirt5MotionBlur] Standalone v0.2 initialized; no NGX, stock TAA retained.");
     return true;
 }
 extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon,HMODULE reshade_module) {
