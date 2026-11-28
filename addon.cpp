@@ -95,8 +95,8 @@ struct QueueTrace {
     unsigned matches = 0;
     std::unique_ptr<dirt5::DlaaQueue> renderer;
     ReadyFrame ready, last;
-    unsigned evaluated = 0, fallbacks = 0, resets = 0, depth_recoveries = 0;
-    bool reset = true;
+    unsigned evaluated = 0, fallbacks = 0, resets = 0, depth_recoveries = 0, blur_frames = 0;
+    bool reset = true, blur_reset = true;
     std::chrono::steady_clock::time_point last_evaluation{};
 };
 struct __declspec(uuid("0BBF4C4A-891B-4F45-98CC-0F78BC13C5CB")) DeviceData {
@@ -140,30 +140,8 @@ struct __declspec(uuid("44C798D7-523C-4C7D-BAB9-2307F91738B1")) ListData {
 bool pass_through = false;
 bool trace_jitter = false;
 bool enable_dlaa = false;
+bool capture_frames = false;
 std::atomic_int sharpening{0};
-bool shader_dump_active = false;
-bool shader_dump_pending = false;
-std::mutex shader_dump_mutex;
-std::unordered_set<uint64_t> shader_dump_seen;
-std::wstring shader_dump_dir;
-
-void DumpShader(const shader_desc& shader, bool pixel) {
-    if (!shader_dump_active || !shader.code || !shader.code_size || shader.code_size > 32u * 1024u * 1024u) return;
-    const auto crc = renodx::utils::hash::ComputeCRC32(static_cast<const uint8_t*>(shader.code), shader.code_size);
-    const uint64_t key = (static_cast<uint64_t>(pixel) << 32) | crc;
-    const std::scoped_lock lock(shader_dump_mutex);
-    if (shader_dump_seen.contains(key)) return;
-    wchar_t name[80]{};
-    std::swprintf(name, std::size(name), L"%ls_%08X_%zu.cso", pixel ? L"ps" : L"cs", static_cast<unsigned>(crc), shader.code_size);
-    const auto path = shader_dump_dir + L"\\" + name;
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return;
-    DWORD written = 0;
-    const bool ok = WriteFile(file, shader.code, static_cast<DWORD>(shader.code_size), &written, nullptr) != FALSE && written == shader.code_size;
-    CloseHandle(file);
-    if (!ok) { DeleteFileW(path.c_str()); return; }
-    shader_dump_seen.insert(key);
-}
 std::atomic_uint motion_view_range{0};
 std::atomic_int motion_blur{0};
 std::atomic_int motion_blur_intensity{100};
@@ -221,15 +199,12 @@ void LoadSettings(const std::wstring& directory) {
     pass_through = startup_settings.mode == kPassThrough;
     trace_jitter = startup_settings.trace_jitter;
     enable_dlaa = startup_settings.mode == kDlaa;
+    capture_frames = startup_settings.mode != kPassThrough;
 }
 
 void DrawSettings(effect_runtime*) {
     constexpr const char* modes[]{"Stock TAA", "DLAA / DLSS (automatic)", "Unfiltered RGB (diagnostic)"};
-    ImGui::TextUnformatted("DIRT 5 DLSS - CAS Probe 1");
-    if (ImGui::Checkbox("Dump native PS/CS (restart required)", &shader_dump_pending)) {
-        reshade::set_config_value(nullptr, kSettingsSection, "DumpNativeShaders", shader_dump_pending);
-    }
-    ImGui::TextUnformatted(shader_dump_active ? "Shader dump active" : "Shader dump inactive");
+    ImGui::TextUnformatted("DIRT 5 DLSS v1.15 Independent Blur");
     if (ImGui::Combo("Anti-aliasing", &pending_settings.mode, modes, static_cast<int>(std::size(modes)))) {
         reshade::set_config_value(nullptr, kSettingsSection, "Mode", pending_settings.mode);
     }
@@ -257,14 +232,17 @@ void DrawSettings(effect_runtime*) {
         motion_blur.store(blur, std::memory_order_relaxed);
         reshade::set_config_value(nullptr, kSettingsSection, "MotionBlur", blur);
     }
-    ImGui::SetItemTooltip("Motion blur with per-draw surface IDs. Applies live in automatic DLAA / DLSS mode.");
+    ImGui::SetItemTooltip("Motion blur with per-draw surface IDs. Applies live in automatic DLAA / DLSS and supported stock TAA frames.");
 
-    int intensity = motion_blur_intensity.load(std::memory_order_relaxed);
-    if (ImGui::SliderInt("Motion blur intensity", &intensity, 0, 400, "%d%%", ImGuiSliderFlags_AlwaysClamp)) {
-        motion_blur_intensity.store(intensity, std::memory_order_relaxed);
-        reshade::set_config_value(nullptr, kSettingsSection, "MotionBlurIntensity", intensity);
+    constexpr int strengths[]{100, 250, 400};
+    constexpr const char* strength_names[]{"Default (100%)", "High (250%)", "Ultra (400%)"};
+    const int current_strength = motion_blur_intensity.load(std::memory_order_relaxed);
+    int intensity = current_strength == 400 ? 2 : current_strength == 250 ? 1 : 0;
+    if (ImGui::Combo("Motion blur intensity", &intensity, strength_names, 3)) {
+        motion_blur_intensity.store(strengths[intensity], std::memory_order_relaxed);
+        reshade::set_config_value(nullptr, kSettingsSection, "MotionBlurIntensity", strengths[intensity]);
     }
-    ImGui::SetItemTooltip("Live exposure multiplier. 100%% = original preset. Blur is limited to one frame of motion.");
+    ImGui::SetItemTooltip("Exposure multiplier. Limited to one frame of motion.");
 
     int length = motion_blur_length.load(std::memory_order_relaxed);
     if (ImGui::SliderInt("Motion blur length", &length, 25, 400, "%d%%", ImGuiSliderFlags_AlwaysClamp)) {
@@ -369,7 +347,7 @@ void DestroyDevice(device* dev) { DeleteData<DeviceData>(dev); }
 void InitList(command_list* cmd) {
     if (!Data<DeviceData>(cmd->get_device())) return;
     CreateData<ListData>(cmd);
-    if (enable_dlaa && cmd->get_native()) {
+    if (capture_frames && cmd->get_native()) {
         // ID3D12GraphicsCommandList::ResourceBarrier in the COM vtable.
         auto** table = *reinterpret_cast<void***>(static_cast<uintptr_t>(cmd->get_native()));
         if (InstallHook(table[26], reinterpret_cast<void*>(&BarrierHook),
@@ -541,7 +519,7 @@ void TraceSubmission(command_queue* queue, command_list* cmd) {
                 status = "render-or-history-bounds";
             }
         }
-        if (enable_dlaa) {
+        if (capture_frames) {
             submission.taa = true;
             submission.ready = {};
             if (taa.frame) {
@@ -578,7 +556,7 @@ void TraceSubmission(command_queue* queue, command_list* cmd) {
         }
         trace.uploads.clear();
     }
-    if (!enable_dlaa || !native_queue_hook_ready.load() || (!submission.taa && !list->final_history.handle)) return;
+    if (!capture_frames || !native_queue_hook_ready.load() || (!submission.taa && !list->final_history.handle)) return;
     if (list->final_history.handle) {
         submission.final_history = list->final_history;
         constexpr auto depth_read = resource_usage::depth_stencil_read | resource_usage::shader_resource;
@@ -595,7 +573,7 @@ void TraceSubmission(command_queue* queue, command_list* cmd) {
 }
 
 void DestroyTraceQueue(command_queue* queue) {
-    if (enable_dlaa) {
+    if (capture_frames) {
         const std::scoped_lock lock(submission_orders_mutex);
         submission_orders.erase(reinterpret_cast<ID3D12CommandQueue*>(static_cast<uintptr_t>(queue->get_native())));
     }
@@ -681,24 +659,28 @@ void STDMETHODCALLTYPE ExecuteHook(ID3D12CommandQueue* queue, UINT count, ID3D12
         }
         if (!failure) {
             ready.preset = preset_index.load(std::memory_order_relaxed);
-            const bool reset = trace.reset || trace.last.render != ready.render || trace.last.history != ready.history ||
-                trace.last.preset != ready.preset || CameraCut(trace.last, ready);
+            const bool blur_reset = trace.blur_reset || trace.last.render != ready.render || trace.last.history != ready.history || CameraCut(trace.last, ready);
+            const bool reset = trace.reset || blur_reset || trace.last.preset != ready.preset;
             const auto now = std::chrono::steady_clock::now();
             const float frame_seconds = std::chrono::duration<float>(now - trace.last_evaluation).count();
             const int exposure = motion_blur.load(std::memory_order_relaxed);
             float blur_scale = 0.0f;
-            if (!reset && exposure && frame_seconds > 0.0f && frame_seconds <= 0.1f) {
+            if (!blur_reset && exposure && frame_seconds > 0.0f && frame_seconds <= 0.1f) {
                 const float shutter_seconds = exposure == 1 ? 1.0f / 150.0f : 1.0f / 300.0f;
                 const float intensity = static_cast<float>(motion_blur_intensity.load(std::memory_order_relaxed)) / 100.0f;
                 blur_scale = std::min(1.0f, shutter_seconds * intensity / frame_seconds);
             }
-            if (trace.renderer->Run(queue, original_execute, ready.frame, ready.render, ready.history,
+            const bool dlss_ok = enable_dlaa && trace.renderer->Run(queue, original_execute, ready.frame, ready.render, ready.history,
                                     ready.jitter_x, ready.jitter_y, reset,
                                     static_cast<UINT>(sharpening.load(std::memory_order_relaxed)),
                                     dirt5::kPresets[ready.preset],
                                     motion_view_range.load(std::memory_order_relaxed), blur_scale,
                                     ready.instances_readable && serial == ready.submission_serial + 1,
-                                    static_cast<float>(motion_blur_length.load(std::memory_order_relaxed)) / 100.0f)) {
+                                    static_cast<float>(motion_blur_length.load(std::memory_order_relaxed)) / 100.0f);
+            const bool blur_ok = !dlss_ok && trace.renderer->RunBlur(queue, original_execute, ready.frame, ready.render, ready.history,
+                blur_scale, ready.instances_readable && serial == ready.submission_serial + 1,
+                static_cast<float>(motion_blur_length.load(std::memory_order_relaxed)) / 100.0f);
+            if (dlss_ok) {
                 trace.last_evaluation = now;
                 ++trace.evaluated;
                 if (reset) ++trace.resets;
@@ -717,12 +699,25 @@ void STDMETHODCALLTYPE ExecuteHook(ID3D12CommandQueue* queue, UINT count, ID3D12
                 trace.last = ready;
                 trace.last.frame.reset();
                 trace.reset = false;
+                trace.blur_reset = false;
             } else {
-                failure = "NGX or evaluation slot unavailable";
+                // Maintain timing even when NGX is absent, including the first frame.
+                trace.last_evaluation = now;
+                trace.last = ready;
+                trace.last.frame.reset();
+                trace.reset = true;
+                trace.blur_reset = false;
+                if (blur_ok) {
+                    if (++trace.blur_frames <= 10 || trace.blur_frames % 600 == 0)
+                        reshade::log::message(reshade::log::level::info, "[Dirt5DLAA] Stock TAA + independent motion blur submitted.");
+                } else if (enable_dlaa) {
+                    failure = "NGX or evaluation slot unavailable";
+                }
             }
         }
         if (failure) {
             trace.reset = true;
+            if (std::strcmp(failure, "NGX or evaluation slot unavailable") != 0) trace.blur_reset = true;
             if (++trace.fallbacks <= 10) {
                 char line[180];
                 std::snprintf(line, sizeof(line), "[Dirt5DLAA] Stock TAA: %s.", failure);
@@ -735,6 +730,7 @@ void STDMETHODCALLTYPE ExecuteHook(ID3D12CommandQueue* queue, UINT count, ID3D12
     if (contains_taa) {
         if (trace.ready.frame) {
             trace.reset = true;
+            trace.blur_reset = true;
             if (++trace.fallbacks <= 10) {
                 reshade::log::message(reshade::log::level::info,
                     "[Dirt5DLAA] Stock TAA: no matching composite submission.");
@@ -934,19 +930,12 @@ bool CreatePipeline(device* dev, pipeline_layout layout, uint32_t count, const p
 
 void InitPipeline(device* dev, pipeline_layout, uint32_t count,
                   const pipeline_subobject* objects, pipeline pso) {
-    if (shader_dump_active) {
-        for (uint32_t i = 0; i < count; ++i) {
-            const bool pixel = objects[i].type == pipeline_subobject_type::pixel_shader;
-            if ((!pixel && objects[i].type != pipeline_subobject_type::compute_shader) || objects[i].count != 1 || !objects[i].data) continue;
-            DumpShader(*static_cast<const shader_desc*>(objects[i].data), pixel);
-        }
-    }
     auto* data = Data<DeviceData>(dev);
     if (!data) return;
     for (uint32_t i = 0; i < count; ++i) {
         if (objects[i].count != 1 || !objects[i].data ||
             (objects[i].type != pipeline_subobject_type::compute_shader &&
-             (!enable_dlaa || objects[i].type != pipeline_subobject_type::pixel_shader))) continue;
+             (!capture_frames || objects[i].type != pipeline_subobject_type::pixel_shader))) continue;
         const auto& shader = *static_cast<const shader_desc*>(objects[i].data);
         if (objects[i].type == pipeline_subobject_type::pixel_shader) {
             if (shader.code && shader.code_size == 7795 &&
@@ -978,7 +967,7 @@ void BindPipeline(command_list* cmd, pipeline_stage stages, pipeline pso) {
     auto* data = Data<DeviceData>(cmd->get_device());
     const std::scoped_lock lock(data->mutex);
     if ((stages & pipeline_stage::compute_shader) != 0) list->taa = data->taa_pipelines.contains(pso.handle);
-    if (enable_dlaa && (stages & pipeline_stage::pixel_shader) != 0) {
+    if (capture_frames && (stages & pipeline_stage::pixel_shader) != 0) {
         list->composite = data->composite_pipelines.contains(pso.handle);
     }
 }
@@ -1002,7 +991,7 @@ void BindTables(command_list* cmd, shader_stage stages, pipeline_layout layout, 
         SetLayout(list, layout);
         bind(list->tables);
     }
-    if (enable_dlaa && (stages & shader_stage::pixel) != 0) {
+    if (capture_frames && (stages & shader_stage::pixel) != 0) {
         if (list->graphics_layout != layout) {
             list->graphics_layout = layout;
             list->graphics_tables = {};
@@ -1026,12 +1015,12 @@ void Barriers(command_list* cmd, uint32_t count, const resource* images,
     auto* list = Data<ListData>(cmd);
     if (!list) return;
     list->barrier_count = count <= list->barriers.size() ? count : 0;
-    const bool observed = enable_dlaa && observed_barriers.barriers.size() == count &&
+    const bool observed = capture_frames && observed_barriers.barriers.size() == count &&
         observed_barriers.list == reinterpret_cast<ID3D12GraphicsCommandList*>(static_cast<uintptr_t>(cmd->get_native()));
     for (uint32_t i = 0; i < list->barrier_count; ++i) {
         list->barriers[i] = {images[i], before[i], after[i]};
     }
-    if (!enable_dlaa) return;
+    if (!capture_frames) return;
     if (!observed) {
         if (count) list->incomplete_transitions = true;
         return;
@@ -1098,7 +1087,8 @@ std::shared_ptr<dirt5::Frame> StageFrame(DeviceData& data, const ListData& list,
         return false;
     };
     if (!has_input_transition(color.image, resource_usage::unordered_access, D3D12_RESOURCE_BARRIER_FLAG_NONE) ||
-        !has_input_transition(motion.image, resource_usage::render_target, D3D12_RESOURCE_BARRIER_FLAG_END_ONLY) ||
+        (!has_input_transition(motion.image, resource_usage::render_target, D3D12_RESOURCE_BARRIER_FLAG_END_ONLY) &&
+         !has_input_transition(motion.image, resource_usage::render_target, D3D12_RESOURCE_BARRIER_FLAG_NONE)) ||
         depth.type != descriptor_type::texture_shader_resource_view || depth.view.format != format::r32_float_x8_uint ||
         motion.type != descriptor_type::texture_shader_resource_view || motion.view.format != format::r16g16b16a16_float ||
         !IsTexture(Native<ID3D12Resource>(depth.image), DXGI_FORMAT_R32G8X24_TYPELESS) ||
@@ -1272,8 +1262,8 @@ bool Dispatch(command_list* cmd, uint32_t x, uint32_t y, uint32_t z) {
     }
     const bool compatible = guard == nullptr;
     bool staged = false;
-    if ((trace_jitter || enable_dlaa) && compatible && batch_binding.buffer.handle && view.cbv.buffer.handle) {
-        auto frame = enable_dlaa && native_queue_hook_ready.load() && native_barrier_hook_ready.load() ?
+    if ((trace_jitter || capture_frames) && compatible && batch_binding.buffer.handle && view.cbv.buffer.handle) {
+        auto frame = capture_frames && native_queue_hook_ready.load() && native_barrier_hook_ready.load() ?
             StageFrame(*data, *list, native, source, depth, motion, target, batch_binding, view.cbv,
                        resolve(kInstances)) : nullptr;
         staged = bool(frame);
@@ -1328,12 +1318,12 @@ template <bool Register> void Events() {
     DIRT5_EVENT(push_descriptors, BindRootDescriptors);
     DIRT5_EVENT(barrier, Barriers);
     DIRT5_EVENT(dispatch, Dispatch);
-    if (enable_dlaa) {
+    if (capture_frames) {
         DIRT5_EVENT(create_pipeline, CreatePipeline);
         DIRT5_EVENT(init_command_queue, InitDlaaQueue);
         DIRT5_EVENT(draw, FindComposite);
     }
-    if (trace_jitter || enable_dlaa) {
+    if (trace_jitter || capture_frames) {
         DIRT5_EVENT(copy_buffer_region, RecordConstantCopy);
         DIRT5_EVENT(execute_command_list, TraceSubmission);
         DIRT5_EVENT(destroy_command_queue, DestroyTraceQueue);
@@ -1356,38 +1346,31 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon, HMODULE reshade_m
         }
     }
     LoadSettings(dirt5::addon_directory);
-    reshade::get_config_value(nullptr, kSettingsSection, "DumpNativeShaders", shader_dump_pending);
-    shader_dump_active = false;
-    shader_dump_seen.clear();
-    if (shader_dump_pending && !dirt5::addon_directory.empty()) {
-        shader_dump_dir = dirt5::addon_directory + L"\\Dirt5-CAS-Dump";
-        shader_dump_active = CreateDirectoryW(shader_dump_dir.c_str(), nullptr) != FALSE || GetLastError() == ERROR_ALREADY_EXISTS;
-        reshade::log::message(reshade::log::level::info, shader_dump_active ? "[Dirt5DLAA] CAS Probe 1: dumping PS/CS bytecode." : "[Dirt5DLAA] CAS Probe 1: dump directory creation failed.");
-    }
     motion_view_range.store(0, std::memory_order_relaxed);
     int exposure = 0;
     reshade::get_config_value(nullptr, kSettingsSection, "MotionBlur", exposure);
     motion_blur.store(exposure >= 0 && exposure <= 2 ? exposure : 0, std::memory_order_relaxed);
     int intensity = 100;
     reshade::get_config_value(nullptr, kSettingsSection, "MotionBlurIntensity", intensity);
-    motion_blur_intensity.store(std::clamp(intensity, 0, 400), std::memory_order_relaxed);
+    motion_blur_intensity.store(intensity >= 325 ? 400 : intensity >= 175 ? 250 : 100, std::memory_order_relaxed);
     int blur_length = 100;
     reshade::get_config_value(nullptr, kSettingsSection, "MotionBlurLength", blur_length);
     motion_blur_length.store(std::clamp(blur_length, 25, 400), std::memory_order_relaxed);
-    if (enable_dlaa) {
+    if (capture_frames) {
         const auto status = MH_Initialize();
         if (status != MH_OK) {
             dirt5::LogResult("Could not initialize D3D12 hooks. Using stock TAA", status);
+            capture_frames = false;
             enable_dlaa = false;
         }
     }
     Events<true>();
     reshade::register_overlay(kSettingsTab, DrawSettings);
     reshade::log::message(reshade::log::level::info,
-        enable_dlaa ? "[Dirt5DLAA] Initialized v1.14 Intensity (automatic DLAA / DLSS)." :
-        pass_through ? "[Dirt5DLAA] Initialized v1.14 Intensity (experimental color pass-through)." :
-                       "[Dirt5DLAA] Initialized v1.14 Intensity (stock TAA).");
-    if (enable_dlaa) {
+        enable_dlaa ? "[Dirt5DLAA] Initialized v1.15 Independent Blur (automatic DLAA / DLSS)." :
+        pass_through ? "[Dirt5DLAA] Initialized v1.15 Independent Blur (experimental color pass-through)." :
+                       "[Dirt5DLAA] Initialized v1.15 Independent Blur (stock TAA).");
+    if (capture_frames) {
         char line[96];
         std::snprintf(line, sizeof(line), "[Dirt5DLAA] Sharpening=%d (0-100).", sharpening.load(std::memory_order_relaxed));
         reshade::log::message(reshade::log::level::info, line);
@@ -1399,7 +1382,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon, HMODULE reshade_m
 extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon, HMODULE reshade_module) {
     reshade::unregister_overlay(kSettingsTab, DrawSettings);
     Events<false>();
-    if (enable_dlaa) {
+    if (capture_frames) {
         native_queue_hook_ready.store(false);
         native_barrier_hook_ready.store(false);
         MH_Uninitialize();

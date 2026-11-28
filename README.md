@@ -1,13 +1,4 @@
-# DIRT 5 — DLSS & Motion Blur
-
-> **Status: Stable — tested in-game by the maintainer.** Use the tested build; development snapshots and experimental revisions may require separate validation.
-
-## Downloads
-
-- [Releases](https://github.com/takagiginjo/DiRT5-Motionblur/releases) — published packages, when available.
-- [Successful GitHub Actions build](https://github.com/takagiginjo/DiRT5-Motionblur/actions/runs/46009023168) — artifact `Dirt5DLSS-Intensity`. Sign in to GitHub to download the ZIP, then extract it before installation. Workflow success confirms compilation, not independent gameplay validation of that exact binary.
-- [ReShade 6.8.0](https://github.com/crosire/reshade/releases/tag/v6.8.0) — use the installer with full add-on support.
-
+# DIRT 5 DLSS
 
 A ReShade add-on for replacing the game's TAA with NVIDIA DLSS/DLAA, based on RenoDX.
 
@@ -18,7 +9,7 @@ An NVIDIA GeForce RTX GPU is required.
 ## Install
 
 1. Install ReShade 6.8.0 with **full add-on support** for `DIRT5.exe`. In the installer, select **DirectX 10/11/12**. [ReShade downloads](https://reshade.me/)
-2. Place `DIRT5DLSS.addon64` beside `DIRT5.exe`. Download it from Releases when published, or from the successful Actions build linked above.
+2. Place `DIRT5DLSS.addon64` beside `DIRT5.exe`. You can find it in the Releases page.
 3. **Download NVIDIA’s `nvngx_dlss.dll` separately and manually copy it into the DIRT 5 game folder beside `DIRT5.exe` and `Dirt5DLSS.addon64`.** The tested version is **310.9.16**, from `lib/Windows_x86_64/rel/` in NVIDIA’s SDK. Use **Download raw file** on the linked page to get the Windows x64 release DLL. [NVIDIA DLSS runtime 310.9.16](https://github.com/NVIDIA/DLSS/blob/v310.9.16/lib/Windows_x86_64/rel/nvngx_dlss.dll)
 4. Launch the game, press **Home** to open ReShade, and select **DIRT 5 DLSS** to confirm it is fully functional. Depending on your ReShade layout, it may first appear as a floating panel that you can dock to the tab bar. ReShade saves your choices automatically.
 
@@ -71,12 +62,19 @@ The live Motion blur intensity slider (0–400%, default 100%) multiplies the se
 ## HQ experimental revision
 Increases adaptive sampling to 9-65 taps, with roughly 1.5 reference pixel spacing before the cap. Mixed upscaled scenery and stock unlabelled geometry footprints now permit up to 50% mismatched coverage with a proportional weight. Tagged moving instances retain strict rejection. This may reduce sharp thin geometry and stepping, but may introduce edge bleeding. Missing or incorrect motion vectors are not fixed. Test DLAA and DLSS separately. Windows compilation and runtime are unverified.
 
+
 ## Experimental hybrid coverage patch
 Based on the HQ + Preset F build. The pack shader adds a depth-consistent 3x3 static-neighbour check and camera-only reprojection for unlabelled pixels with invalid or very short projected motion. It also conservatively renormalizes accepted samples on unlabelled scenery. Tagged moving objects and wheel paths retain their previous treatment. This does not change NGX inputs, shader bindings, root signatures, or C++ code. It cannot recover geometry composited after the captured scene or pixels with unusable depth. Existing VRS toggle workaround remains unchanged. Experimental: Windows/DXC compilation and in-game validation are required.
 
 ## Experimental crowd coverage
 Based on the Hybrid build. Tagged non-wheel dynamic pixels with native motion closely matching camera-only reprojection receive a smoothly increased soft rolloff and modest accepted-tap renormalization. Same-ID/depth rejection and wheel handling are unchanged. This is a heuristic, not semantic crowd identification; some vehicles can also qualify. Windows build and runtime are untested. Keep the Hybrid binary for rollback.
 
-## Troubleshooting
+## v1.15 experimental independent blur
 
-Install only one version of this add-on at a time. If the effect does not appear, confirm ReShade was installed with full add-on support and check `ReShade.log`. Include the game version, GPU, add-on build and relevant logs when reporting issues.
+This build retains the upstream NGX feature selection, original preparation and motion-ID shader, with the previous hybrid/crowd pack shader and a 32-tap cap. Exposure remains Off / DriveClub / Short; intensity is Default 100%, High 250%, Ultra 400%; length remains 25–400%. Old intensity values are rounded to the nearest preset.
+
+Stock TAA mode now registers the same capture hooks as automatic mode. A separate set of fenced graphics slots can copy the active stock TAA history rectangle and run blur without NGX initialization or evaluation. This is an experimental fallback for matching render/history extents only, and still requires verified jitter, motion/depth, resource states and a matching composite submission. It writes the processed result back into the game's history texture (like upstream DLSS); temporal feedback/ghosting must be tested. It does not yet isolate the history texture from subsequent TAA frames. Native sharpening bypass is not included in this archive. Custom sharpening remains available for DLSS; stock-TAA fallback applies zero custom sharpening. The diagnostic unfiltered mode does not run independent blur.
+
+One conservative staging change accepts a verified full motion render-target-to-read barrier in addition to the original split-barrier END_ONLY form. No claim that this fixes all VRS/startup cases. The previously captured failed startup log had staged=0, so fallback cannot help if capture itself fails. No Windows compilation or in-game validation has been performed for this build.
+
+Test: use equal Render/History/Final, disable dynamic resolution, select stock TAA and restart. Choose DriveClub/High/100% length, check for `Stock TAA + independent motion blur submitted`. Then try automatic mode over repeated cold launches without VRS changes. Send ReShade.log if either path fails. Keep the old addon for rollback; use only one version at a time.

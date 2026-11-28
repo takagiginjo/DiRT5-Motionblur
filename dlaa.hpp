@@ -157,8 +157,9 @@ public:
              bool instances_readable = false, float blur_length = 1.0f) {
         if (disabled_ || !fence_) return false;
         Prune();
+        if (ngx_failed_) return false;
         if (!ngx_initialized_ && !Initialize()) {
-            disabled_ = true;
+            ngx_failed_ = true;
             return false;
         }
         const bool upscale = IsUpscale(render.size, history.size);
@@ -274,6 +275,114 @@ public:
         return true;
     }
 
+
+    // Stock-TAA fallback: independent GPU resources, no NGX calls. The
+    // original composite consumes the modified history, as in upstream DLSS.
+    bool RunBlur(ID3D12CommandQueue* queue, ExecuteLists execute, const std::shared_ptr<Frame>& frame,
+                 Rect render, Rect history, float blur_scale, bool instances_readable, float blur_length) {
+        if (disabled_ || blur_failed_ || !fence_ || blur_scale <= 0.0f) return false;
+        // First experiment only supports matching render/history extents.
+        if (render.size != history.size) return false;
+        Prune();
+        if (!blur_initialized_) {
+            if (!InitializeGraphics(blur_slots_)) { blur_failed_ = true; return false; }
+            blur_initialized_ = true;
+        }
+        EvalSlot* selected = nullptr;
+        const auto completed = fence_->GetCompletedValue();
+        for (auto& candidate : blur_slots_) {
+            if (candidate.serial <= completed) { selected = &candidate; break; }
+        }
+        if (!selected) return false;
+        auto& slot = *selected;
+        constexpr auto state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        constexpr auto flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        if (!slot.output || Size(slot.output.Get()) != history.size || !slot.color || !slot.depth || !slot.motion) {
+            if (!Texture(device_.Get(), DXGI_FORMAT_R16G16_FLOAT, state, flags, slot.motion.ReleaseAndGetAddressOf(), render.size) ||
+                !Texture(device_.Get(), DXGI_FORMAT_R32_FLOAT, state, flags, slot.depth.ReleaseAndGetAddressOf(), render.size) ||
+                !Texture(device_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, state, flags, slot.color.ReleaseAndGetAddressOf(), render.size) ||
+                !Texture(device_.Get(), DXGI_FORMAT_R11G11B10_FLOAT, D3D12_RESOURCE_STATE_COPY_DEST,
+                         D3D12_RESOURCE_FLAG_NONE, slot.output.ReleaseAndGetAddressOf(), history.size)) {
+                blur_failed_ = true; return false;
+            }
+        }
+        if (FAILED(slot.allocator->Reset()) || FAILED(slot.list->Reset(slot.allocator.Get(), prepare_.Get()))) {
+            blur_failed_ = true; return false;
+        }
+        PopulateDescriptors(slot, *frame, instances_readable, true);
+        auto* list = slot.list.Get();
+        auto* staged_color = frame->staging->color.Get();
+        auto* staged_motion = frame->staging->motion.Get();
+        constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        constexpr auto write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        D3D12_RESOURCE_BARRIER to_read[]{
+            Transition(staged_color, D3D12_RESOURCE_STATE_COPY_DEST, read),
+            Transition(staged_motion, D3D12_RESOURCE_STATE_COPY_DEST, read),
+        };
+        list->ResourceBarrier(2, to_read);
+        ID3D12DescriptorHeap* heaps[]{slot.descriptors.Get()};
+        list->SetDescriptorHeaps(1, heaps);
+        list->SetComputeRootSignature(prepare_root_.Get());
+        list->SetComputeRootConstantBufferView(0, frame->batch->GetGPUVirtualAddress() + frame->batch_offset);
+        list->SetComputeRootConstantBufferView(1, frame->view->GetGPUVirtualAddress() + frame->view_offset);
+        list->SetComputeRootDescriptorTable(2, Gpu(slot, 0));
+        const UINT render_rect[]{render.x, render.y, render.size.width, render.size.height};
+        list->SetComputeRoot32BitConstants(3, 4, render_rect, 0);
+        Dispatch(list, render.size);
+
+        D3D12_RESOURCE_BARRIER prepare_done[]{
+            Transition(staged_color, read, D3D12_RESOURCE_STATE_COPY_DEST),
+            Transition(slot.motion.Get(), write, read),
+            Transition(slot.depth.Get(), write, read),
+            Transition(slot.color.Get(), write, read),
+        };
+        list->ResourceBarrier(static_cast<UINT>(std::size(prepare_done)), prepare_done);
+
+        auto to_copy = Transition(frame->history.Get(), read, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list->ResourceBarrier(1, &to_copy);
+        D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
+        src.pResource = frame->history.Get();
+        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dst.pResource = slot.output.Get();
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        const D3D12_BOX region{history.x, history.y, 0, history.x + history.size.width, history.y + history.size.height, 1};
+        list->CopyTextureRegion(&dst, 0, 0, 0, &src, &region);
+        D3D12_RESOURCE_BARRIER pack_barriers[]{
+            Transition(slot.output.Get(), D3D12_RESOURCE_STATE_COPY_DEST, read),
+            Transition(frame->history.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, write),
+        };
+        list->ResourceBarrier(2, pack_barriers);
+        list->SetDescriptorHeaps(1, heaps);
+        list->SetComputeRootSignature(pack_root_.Get());
+        list->SetPipelineState(pack_.Get());
+        list->SetComputeRootDescriptorTable(0, Gpu(slot, 6));
+        const UINT pack_settings[]{0, history.x, history.y, history.size.width, history.size.height,
+                                   0, render.size.width, render.size.height,
+                                   std::bit_cast<UINT>(blur_scale), render.x, render.y, std::bit_cast<UINT>(blur_length)};
+        list->SetComputeRoot32BitConstants(1, static_cast<UINT>(std::size(pack_settings)), pack_settings, 0);
+        list->SetComputeRootConstantBufferView(2, frame->batch->GetGPUVirtualAddress() + frame->batch_offset);
+        list->SetComputeRootConstantBufferView(3, frame->view->GetGPUVirtualAddress() + frame->view_offset);
+        Dispatch(list, history.size);
+        D3D12_RESOURCE_BARRIER done[]{
+            Transition(staged_motion, read, D3D12_RESOURCE_STATE_COPY_DEST),
+            Transition(slot.output.Get(), read, D3D12_RESOURCE_STATE_COPY_DEST),
+            Transition(frame->history.Get(), write, read),
+            Transition(slot.motion.Get(), read, write),
+            Transition(slot.depth.Get(), read, write),
+            Transition(slot.color.Get(), read, write),
+        };
+        list->ResourceBarrier(static_cast<UINT>(std::size(done)), done);
+        if (FAILED(list->Close())) {
+            blur_failed_ = true;
+            return false;
+        }
+        ID3D12CommandList* lists[]{list};
+        execute(queue, 1, lists);
+        slot.serial = serial_ + 1;
+        Track(queue, frame);
+        return true;
+    }
+
 private:
     struct EvalSlot {
         ComPtr<ID3D12CommandAllocator> allocator;
@@ -282,7 +391,8 @@ private:
         ComPtr<ID3D12Resource> motion, depth, color, output;
         UINT64 serial = 0;
     };
-    std::array<EvalSlot, 3> slots_{};
+    std::array<EvalSlot, 3> slots_{}, blur_slots_{};
+    bool ngx_failed_ = false, blur_initialized_ = false, blur_failed_ = false;
     ComPtr<ID3D12Device> device_;
     ComPtr<ID3D12Fence> fence_;
     ComPtr<ID3D12RootSignature> prepare_root_, pack_root_;
@@ -358,16 +468,22 @@ private:
             return false;
         }
         result = NVSDK_NGX_D3D12_AllocateParameters(&parameters_);
-        if (NVSDK_NGX_FAILED(result) ||
-            !Pipeline(true, kPrepareCS, sizeof(kPrepareCS), prepare_root_.GetAddressOf(), prepare_.GetAddressOf()) ||
-            !Pipeline(false, kPackCS, sizeof(kPackCS), pack_root_.GetAddressOf(), pack_.GetAddressOf())) {
+        if (NVSDK_NGX_FAILED(result) || !InitializeGraphics(slots_)) {
             LogResult("DLAA pipeline setup failed", result);
             return false;
+        }
+        return true;
+    }
+
+    bool InitializeGraphics(std::array<EvalSlot, 3>& slots) {
+        if (!prepare_ || !pack_) {
+            if (!Pipeline(true, kPrepareCS, sizeof(kPrepareCS), prepare_root_.ReleaseAndGetAddressOf(), prepare_.ReleaseAndGetAddressOf()) ||
+                !Pipeline(false, kPackCS, sizeof(kPackCS), pack_root_.ReleaseAndGetAddressOf(), pack_.ReleaseAndGetAddressOf())) return false;
         }
         increment_ = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         const D3D12_DESCRIPTOR_HEAP_DESC heap{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 12,
                                             D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
-        for (auto& slot : slots_) {
+        for (auto& slot : slots) {
             if (FAILED(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.allocator))) ||
                 FAILED(device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(), nullptr,
                                                   IID_PPV_ARGS(&slot.list))) ||
@@ -476,7 +592,7 @@ private:
     D3D12_GPU_DESCRIPTOR_HANDLE Gpu(const EvalSlot& slot, UINT index) const {
         return {slot.descriptors->GetGPUDescriptorHandleForHeapStart().ptr + UINT64(index) * increment_};
     }
-    void PopulateDescriptors(const EvalSlot& slot, const Frame& frame, bool use_instances) {
+    void PopulateDescriptors(const EvalSlot& slot, const Frame& frame, bool use_instances, bool stock = false) {
         auto srv = [&](UINT index, ID3D12Resource* image, DXGI_FORMAT format) {
             D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
             desc.Format = format;
@@ -497,7 +613,7 @@ private:
         uav(3, slot.motion.Get(), DXGI_FORMAT_R16G16_FLOAT);
         uav(4, slot.depth.Get(), DXGI_FORMAT_R32_FLOAT);
         uav(5, slot.color.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-        srv(6, slot.output.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+        srv(6, slot.output.Get(), stock ? DXGI_FORMAT_R11G11B10_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT);
         srv(7, slot.motion.Get(), DXGI_FORMAT_R16G16_FLOAT);
         srv(8, slot.depth.Get(), DXGI_FORMAT_R32_FLOAT);
         srv(9, frame.staging->motion.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);

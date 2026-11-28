@@ -264,7 +264,7 @@ float3 BlurScene(float2 uv, int2 renderSize, float3 centerColor, bool upscaled) 
     direction *= spanScale;
     const float jitter = frac(dot(floor(uv * float2(HistoryWidth, HistoryHeight)), float2(0.7548777, 0.5698403)));
     const int baseTaps = limitedSpan > 14.0 ? 17 : 9;
-    const int taps = max(baseTaps, min(65, 1 + 2 * int(ceil(limitedSpan / 3.0))));
+    const int taps = max(baseTaps, min(32, 1 + 2 * int(ceil(limitedSpan / 3.0))));
     const float stepSize = 1.0 / (taps - 1);
     float3 difference = 0.0;
     int silhouetteRejects = 0;
