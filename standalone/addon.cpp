@@ -4,6 +4,7 @@
 #include <include/reshade.hpp>
 #include <MinHook.h>
 #include "renderer.hpp"
+#include "motion-id.inc"
 
 #include <algorithm>
 #include <array>
@@ -190,7 +191,7 @@ void LoadSettings() {
     load("Rejection",motion_blur_rejection,0,100);
 }
 void DrawSettings(effect_runtime*) {
-    ImGui::TextUnformatted("DIRT 5 Motion Blur v0.3 - standalone Remake renderer");
+    ImGui::TextUnformatted("DIRT 5 Motion Blur v0.4 - standalone Remake renderer");
     ImGui::TextUnformatted("Stock TAA; no DLSS or NVIDIA runtime required.");
     if (OtherAddonPresent()) ImGui::TextUnformatted("Remove Dirt5DLSS.addon64 before using this experimental build.");
     int exposure=motion_blur.load();
@@ -628,7 +629,7 @@ void STDMETHODCALLTYPE ExecuteHook(ID3D12CommandQueue* queue, UINT count, ID3D12
                 scale=std::min(1.0f,(exposure==1?1.0f/150.0f:1.0f/300.0f)*float(motion_blur_intensity.load())/100.0f/frame_seconds);
             if(scale>0.0f) {
                 submitted=trace.renderer->Run(queue,original_execute,ready.frame,ready.render,ready.history,
-                    entry.history_post_state,count,lists,scale,float(motion_blur_length.load())/100.0f,
+                    entry.history_post_state,count,lists,ready.instances_readable && serial == ready.submission_serial + 1,scale,float(motion_blur_length.load())/100.0f,
                     static_cast<UINT>(motion_blur_samples.load()),static_cast<UINT>(motion_blur_rejection.load()));
                 if(!submitted) failure="standalone renderer or evaluation slot unavailable";
                 else {
@@ -824,6 +825,34 @@ void DestroyLayout(device* dev, pipeline_layout layout) {
         const std::scoped_lock lock(data->mutex);
         data->layouts.erase(layout.handle);
     }
+}
+
+bool CreatePipeline(device* dev, pipeline_layout layout, uint32_t count, const pipeline_subobject* objects) {
+    shader_desc* pixel = nullptr;
+    bool motion_target = false;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto& object = objects[i];
+        if (object.count != 1 || !object.data) continue;
+        if (object.type == pipeline_subobject_type::pixel_shader) {
+            pixel = static_cast<shader_desc*>(object.data);
+        } else if (object.type == pipeline_subobject_type::render_target_formats) {
+            motion_target = *static_cast<const format*>(object.data) == format::r16g16b16a16_float;
+        }
+    }
+    if (!motion_target || !pixel || !pixel->code || pixel->code_size != 5067 ||
+        ComputeCRC32(static_cast<const uint8_t*>(pixel->code), pixel->code_size) != kMotionPixelHash) return false;
+    auto* data = Data<DeviceData>(dev);
+    if (!data) return false;
+    const std::scoped_lock lock(data->mutex);
+    const auto root = data->layouts.find(layout.handle);
+    if (root == data->layouts.end() || !root->second.motion_draw_constants) return false;
+    pixel->code = kMotionIdPS;
+    pixel->code_size = sizeof(kMotionIdPS);
+    static std::once_flag reported;
+    std::call_once(reported, [] {
+        reshade::log::message(reshade::log::level::info, "[Dirt5MotionBlur] Enabled motion surface IDs in MotionVectors_PS.");
+    });
+    return true;
 }
 
 void InitPipeline(device* dev, pipeline_layout, uint32_t count,
@@ -1223,6 +1252,7 @@ template <bool Register> void Events() {
     DIRT5_EVENT(barrier, Barriers);
     DIRT5_EVENT(dispatch, Dispatch);
     if (enable_blur) {
+        DIRT5_EVENT(create_pipeline, CreatePipeline);
         DIRT5_EVENT(init_command_queue, InitDlaaQueue);
         DIRT5_EVENT(draw, FindComposite);
     }
@@ -1255,7 +1285,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon,HMODULE reshade_mo
     enable_blur=true;
     Events<true>();
     reshade::register_overlay(kSettingsTab,DrawSettings);
-    reshade::log::message(reshade::log::level::info,"[Dirt5MotionBlur] Standalone v0.3 initialized; no NGX, stock TAA retained.");
+    reshade::log::message(reshade::log::level::info,"[Dirt5MotionBlur] Standalone v0.4 initialized; no NGX, stock TAA retained.");
     return true;
 }
 extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon,HMODULE reshade_module) {
