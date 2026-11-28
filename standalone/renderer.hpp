@@ -205,7 +205,7 @@ public:
             if(!companion_context_)companion_context_=companion_api_->create(device_.Get());
             if(companion_context_)dlss=companion_api_->ensure(companion_context_,queue,execute,
                 render.size.width,render.size.height,history.size.width,history.size.height,
-                fence_->GetCompletedValue()>=serial_)!=FALSE;
+                fence_->GetCompletedValue()>=last_eval_serial_)!=FALSE;
         }
         if(!dlss){companion_reset_=true;if(blur_scale<=0.0f)return false;}
         EvalSlot* selected = nullptr;
@@ -311,6 +311,7 @@ public:
         for(UINT i=1;i<game_count;++i) merged.push_back(game_lists[i]);
         execute(queue,static_cast<UINT>(merged.size()),merged.data());
         slot.serial = serial_ + 1;
+        last_eval_serial_=slot.serial;
         Track(queue, frame); // even if signaling fails, the composite was already submitted.
         companion_reset_=!dlss;
         if(dlss && (++dlss_frames_<=5||dlss_frames_%600==0))reshade::log::message(reshade::log::level::info,"[Dirt5MotionBlur] Companion reconstruction + motion blur composite submitted; native TAA restored.");
@@ -330,7 +331,7 @@ private:
     ComPtr<ID3D12RootSignature> prepare_root_, pack_root_;
     ComPtr<ID3D12PipelineState> prepare_, pack_;
     std::deque<std::pair<UINT64, std::shared_ptr<Frame>>> in_flight_;
-    UINT64 serial_ = 0;
+    UINT64 serial_ = 0, last_eval_serial_ = 0;
     UINT increment_ = 0;
     bool initialized_ = false, disabled_ = false;
     Extent render_size_{}, history_size_{};
@@ -402,7 +403,10 @@ private:
     }
     bool EnsureSize(Extent render, Extent history) {
         if (render == render_size_ && history == history_size_) return true;
-        if (fence_->GetCompletedValue() < serial_) return false;
+        if (fence_->GetCompletedValue() < last_eval_serial_) return false;
+        char resize_log[160];
+        std::snprintf(resize_log,sizeof(resize_log),"[Dirt5MotionBlur] Reallocating evaluation textures: %ux%u -> %ux%u.",render.width,render.height,history.width,history.height);
+        reshade::log::message(reshade::log::level::info,resize_log);
         constexpr auto write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         constexpr auto flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         for (auto& slot : slots_) {
