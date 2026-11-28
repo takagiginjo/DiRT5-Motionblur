@@ -27,6 +27,42 @@ foreach ($shader in @(@('prepare', 'kPrepareCS', 'cs_6_0'), @('pack', 'kPackCS',
     if ($LASTEXITCODE -ne 0) { throw "DXC failed for $($shader[0]).hlsl." }
 }
 
+# Recover native sharpening inputs even when an older workflow is used.
+$nativeRef = 'adf8e9647e949a93a710251ef225f610f97ab0a8'
+$nativePaths = @('tools/assemble-native.cpp')
+foreach ($hash in @('41177900','8507BAFD','984E7E8B','70615BEB')) {
+    $nativePaths += "shaders/native/$hash.ll"
+    $nativePaths += "shaders/native/$hash.cso"
+}
+$missing = @($nativePaths | Where-Object { !(Test-Path -LiteralPath (Join-Path $PSScriptRoot $_) -PathType Leaf) })
+if ($missing.Count -gt 0) {
+    Write-Host 'Restoring native sharpening assets from pinned fix-8 commit...'
+    & git -C $PSScriptRoot fetch --no-tags --depth=1 origin $nativeRef
+    if ($LASTEXITCODE -ne 0) { throw 'Could not fetch pinned fix-8 commit. Ensure the repository checkout has access to origin.' }
+    & git -C $PSScriptRoot restore "--source=$nativeRef" --worktree -- $nativePaths
+    if ($LASTEXITCODE -ne 0) { throw 'Could not restore native sharpening source files.' }
+}
+foreach ($path in $nativePaths) {
+    if (!(Test-Path -LiteralPath (Join-Path $PSScriptRoot $path) -PathType Leaf)) { throw "Missing native sharpening input: $path" }
+}
+
+$dxcExe = (Get-Command $Dxc -ErrorAction Stop).Source
+$dxcDll = Join-Path (Split-Path -Parent $dxcExe) 'dxcompiler.dll'
+if (!(Test-Path $dxcDll)) { throw 'dxcompiler.dll is required beside dxc.exe' }
+$headerDir = Join-Path $objectDir 'dxc-headers'
+New-Item -ItemType Directory -Force $headerDir | Out-Null
+$header = Join-Path $headerDir 'dxcapi.h'
+if (!(Test-Path $header)) {
+    Invoke-WebRequest 'https://raw.githubusercontent.com/microsoft/DirectXShaderCompiler/v1.8.2505.1/include/dxc/dxcapi.h' -OutFile $header
+}
+$assembler = Join-Path $objectDir 'assemble-native.exe'
+& cl.exe /nologo /std:c++20 /EHsc /O2 /MT /DNOMINMAX "/I$headerDir" "/Fo:$objectDir\assemble-native.obj" "/Fe:$assembler" (Join-Path $PSScriptRoot 'tools/assemble-native.cpp')
+if ($LASTEXITCODE -ne 0) { throw 'DXIL assembler helper build failed' }
+foreach ($hash in @('41177900','8507BAFD','984E7E8B','70615BEB')) {
+    & $assembler $dxcDll (Join-Path $PSScriptRoot "shaders/native/$hash.ll") (Join-Path $PSScriptRoot "shaders/native/$hash.cso") (Join-Path $objectDir "native-$hash.inc")
+    if ($LASTEXITCODE -ne 0) { throw "DXIL patch validation failed for $hash" }
+}
+
 $hookObjects = foreach ($source in @('buffer', 'hook', 'trampoline', 'hde\hde64')) {
     $object = Join-Path $objectDir "$(Split-Path -Leaf $source).obj"
     & cl.exe /nologo /TC /O2 /MT /DNDEBUG "/Fo:$object" /c "$minHookPath\src\$source.c" | Out-Host
