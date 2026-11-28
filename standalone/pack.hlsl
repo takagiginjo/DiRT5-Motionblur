@@ -133,9 +133,13 @@ void main(uint3 thread : SV_DispatchThreadID) {
     const int n=clamp(int(SampleLimit),8,64);
     const float jitter=RemakeNoise(thread.xy)-0.5;
     const float centerDepth=DistanceAt(rp);
-    float3 sum=0.0;float total=0.0;
+    float3 sum=0.0;float total=0.0;float nominal=0.0;
+    const float rejection=saturate(float(RejectionPercent)/100.0);
     [loop] for(int i=0;i<n;++i) {
         const float t=(float(i)+0.5+jitter)/float(n)-0.5;
+        // Smooth shutter tails; keep the original uniform shutter at rejection=0.
+        const float shutter=lerp(1.0,0.55+0.45*cos(3.14159265*t),rejection);
+        nominal+=shutter;
         const float2 tap=uv+(wheel?lerp(linearDelta*spanScale*t,SpinUV(current,ndc,spin,angle*spanScale*t),spin.confidence):delta*t);
         if(any(tap<0.0)||any(tap>=1.0))continue;
         if(!all(isfinite(tap)))continue;
@@ -145,6 +149,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
             if(TaggedMotion.Load(int3(q+int2(RenderOrigin),0)).w!=tagged.w)surfaceWeight=1.0-spin.confidence;
         }
         float weight=1.0;
+        float boundary=0.0;
         [branch] if(RejectionPercent>0u){
             const int2 q=min(int2(tap*float2(renderSize)),int2(renderSize)-1);
             const float d=DistanceAt(q);
@@ -152,13 +157,23 @@ void main(uint3 thread : SV_DispatchThreadID) {
             const float foreground=smoothstep(0.05,0.30,max(0.0,(centerDepth-d)/max(centerDepth,1e-4)));
             const float depthEdge=smoothstep(0.08,0.45,abs(d-centerDepth)/max(max(d,centerDepth),1e-4));
             const float motionEdge=smoothstep(0.30,0.95,length(v-motion)/max(2.0,max(length(v),length(motion))));
-            weight=1.0-0.98*saturate(float(RejectionPercent)/100.0)*max(foreground,depthEdge*motionEdge);
+            // Reject moving silhouettes even when their depth is similar.
+            // Near and far disocclusions both matter, not only foreground.
+            boundary=max(foreground,max(depthEdge*0.75,motionEdge*0.85));
+            const float joint=max(boundary,depthEdge*motionEdge);
+            const float keep=1.0-saturate(joint);
+            weight=lerp(1.0,max(0.005,keep*keep),rejection);
         }
-        weight*=surfaceWeight;
-        sum+=CleanHistory.SampleLevel(LinearClamp,tap,0.0)*weight;
+        weight*=surfaceWeight*shutter;
+        // Avoid interpolating a rejected surface into an accepted one near
+        // motion/depth boundaries. Interior scenery keeps bilinear sampling.
+        const int2 hp=clamp(int2(tap*float2(historySize)),int2(0,0),int2(historySize)-1);
+        const float3 linear=CleanHistory.SampleLevel(LinearClamp,tap,0.0);
+        const float3 point=CleanHistory.Load(int3(hp,0));
+        sum+=lerp(linear,point,rejection*smoothstep(0.15,0.65,boundary))*weight;
         total+=weight;
     }
     const float3 filtered=total>1e-5?sum/total:center;
-    const float coverage=saturate(total/max(2.0,float(n)*0.15));
+    const float coverage=saturate(total/max(2.0,nominal*lerp(0.15,0.30,rejection)));
     HistoryColor[target]=clamp(lerp(center,filtered,coverage),0.0,65000.0);
 }
