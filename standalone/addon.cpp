@@ -5,6 +5,10 @@
 #include <MinHook.h>
 #include "renderer.hpp"
 #include "motion-id.inc"
+#include "native-41177900.inc"
+#include "native-8507BAFD.inc"
+#include "native-984E7E8B.inc"
+#include "native-70615BEB.inc"
 
 #include <algorithm>
 #include <array>
@@ -34,6 +38,29 @@ uint32_t ComputeCRC32(const uint8_t* bytes, size_t size) {
 bool OtherAddonPresent() { return GetModuleHandleW(L"Dirt5DLSS.addon64") != nullptr; }
 constexpr uint32_t kTaaHash = 0xF35783D3;
 constexpr uint32_t kCompositeHash = 0x41177900;
+// Startup-only PSO substitution: no write to game constant buffers.
+bool native_sharpen_pending = false;
+bool native_sharpen_active = false; // true = preserve stock sharpening
+std::atomic<unsigned> native_sharpen_patches{0};
+struct NativeSharpVariant {
+    uint32_t hash;
+    size_t original_size;
+    const unsigned char* code;
+    size_t size;
+};
+constexpr NativeSharpVariant kNativeSharpVariants[] = {
+    {0x41177900, 7795, kNativeNoSharp_41177900, sizeof(kNativeNoSharp_41177900)},
+    {0x8507BAFD, 8239, kNativeNoSharp_8507BAFD, sizeof(kNativeNoSharp_8507BAFD)},
+    {0x984E7E8B, 20231, kNativeNoSharp_984E7E8B, sizeof(kNativeNoSharp_984E7E8B)},
+    {0x70615BEB, 20723, kNativeNoSharp_70615BEB, sizeof(kNativeNoSharp_70615BEB)},
+};
+bool IsOriginalOrPatchedComposite(const shader_desc& shader) {
+    const auto& v = kNativeSharpVariants[0];
+    if (!shader.code) return false;
+    if (shader.code_size == v.size && std::memcmp(shader.code, v.code, v.size) == 0) return true;
+    return shader.code_size == v.original_size &&
+        ComputeCRC32(static_cast<const uint8_t*>(shader.code), shader.code_size) == kCompositeHash;
+}
 constexpr uint32_t kMotionPixelHash = 0x9FA3C08F;
 constexpr uint32_t kMaxRootParameters = 64;
 constexpr uint64_t kBatchBytes = 144;
@@ -183,6 +210,10 @@ std::atomic_int motion_blur_rejection{50};
 constexpr char kSettingsSection[] = "DIRT5_STANDALONE_MOTION_BLUR";
 constexpr char kSettingsTab[] = "DIRT 5 Motion Blur";
 void LoadSettings() {
+    native_sharpen_pending=false;
+    reshade::get_config_value(nullptr,kSettingsSection,"NativeSharpening",native_sharpen_pending);
+    native_sharpen_active=native_sharpen_pending;
+    native_sharpen_patches.store(0);
     auto load = [](const char* name, std::atomic_int& value, int lo, int hi) {
         int v = value.load();
         reshade::get_config_value(nullptr, kSettingsSection, name, v);
@@ -195,9 +226,12 @@ void LoadSettings() {
     load("Rejection",motion_blur_rejection,0,100);
 }
 void DrawSettings(effect_runtime*) {
-    ImGui::TextUnformatted("DIRT 5 Motion Blur v0.13-companion-resize - standalone Remake renderer");
+    ImGui::TextUnformatted("DIRT 5 Motion Blur v0.14-native-cas - standalone Remake renderer");
     ImGui::TextUnformatted("Stock TAA; no DLSS or NVIDIA runtime required.");
     if (OtherAddonPresent()) ImGui::TextUnformatted("Remove Dirt5DLSS.addon64 before using this experimental build.");
+    if(ImGui::Checkbox("Native sharpening (restart required)",&native_sharpen_pending))
+        reshade::set_config_value(nullptr,kSettingsSection,"NativeSharpening",native_sharpen_pending);
+    ImGui::Text("Native CAS: %s (%u substitutions)",native_sharpen_active?"stock":"bypass requested",native_sharpen_patches.load());
     int exposure=motion_blur.load();
     const char* exposures[]{"Off","1/150 s","1/300 s"};
     if(ImGui::Combo("Shutter (live)",&exposure,exposures,3)){
@@ -929,6 +963,19 @@ bool CreatePipeline(device* dev, pipeline_layout layout, uint32_t count, const p
             motion_target = *static_cast<const format*>(object.data) == format::r16g16b16a16_float;
         }
     }
+    if (pixel && pixel->code && !native_sharpen_active) {
+        for (const auto& v : kNativeSharpVariants) {
+            if (pixel->code_size != v.original_size ||
+                ComputeCRC32(static_cast<const uint8_t*>(pixel->code), pixel->code_size) != v.hash) continue;
+            pixel->code = v.code;
+            pixel->code_size = v.size;
+            ++native_sharpen_patches;
+            char line[128];
+            std::snprintf(line, sizeof(line), "[Dirt5MotionBlur] Native sharpening bypass substituted PS %08X.", static_cast<unsigned>(v.hash));
+            reshade::log::message(reshade::log::level::info, line);
+            return true;
+        }
+    }
     if (!motion_target || !pixel || !pixel->code || pixel->code_size != 5067 ||
         ComputeCRC32(static_cast<const uint8_t*>(pixel->code), pixel->code_size) != kMotionPixelHash) return false;
     auto* data = Data<DeviceData>(dev);
@@ -962,8 +1009,7 @@ void InitPipeline(device* dev, pipeline_layout, uint32_t count,
              (!enable_blur || objects[i].type != pipeline_subobject_type::pixel_shader))) continue;
         const auto& shader = *static_cast<const shader_desc*>(objects[i].data);
         if (objects[i].type == pipeline_subobject_type::pixel_shader) {
-            if (shader.code && shader.code_size == 7795 &&
-                ComputeCRC32(static_cast<const uint8_t*>(shader.code), shader.code_size) == kCompositeHash) {
+            if (IsOriginalOrPatchedComposite(shader)) {
                 const std::scoped_lock lock(data->mutex);
                 data->composite_pipelines.insert(pso.handle);
                 reshade::log::message(reshade::log::level::info, "[Dirt5MotionBlur] Found HistoryToBackBufferPSMain 41177900.");
@@ -1475,7 +1521,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon,HMODULE reshade_mo
     enable_blur=true;
     Events<true>();
     reshade::register_overlay(kSettingsTab,DrawSettings);
-    reshade::log::message(reshade::log::level::info,"[Dirt5MotionBlur] Standalone v0.13-companion-resize initialized; no NGX, stock TAA retained.");
+    reshade::log::message(reshade::log::level::info,"[Dirt5MotionBlur] Standalone v0.14-native-cas initialized; no NGX, stock TAA retained.");
     return true;
 }
 extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon,HMODULE reshade_module) {
