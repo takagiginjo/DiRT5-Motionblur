@@ -1,16 +1,16 @@
-# DiRT 5 Standalone Motion Blur v0.2
+# DiRT 5 Standalone Motion Blur v0.3
 
 Experimental independent ReShade DX12 add-on. Requires ReShade 6.8.0 full addon support and stock DiRT 5 TAA. Does **not** use or link NVIDIA NGX, DLSS, DLAA, or RenoDX. The existing DLSS addon remains unchanged.
 
 ## First test
 
-Remove the existing Dirt5DLSS.addon64 from the game directory for this test (keep it as backup). Download Dirt5MotionBlur-Standalone-v0.2 from the standalone GitHub Actions workflow, install Dirt5MotionBlur.addon64, and start the game with its normal TAA. Open ReShade's DIRT 5 Motion Blur tab. Start with shutter 1/150 s, intensity 150%, length 100%, 32 samples, depth rejection 50%. All five settings are live. Try 48–64 taps only after confirming performance.
+Remove the existing Dirt5DLSS.addon64 from the game directory for this test (keep it as backup). Download Dirt5MotionBlur-Standalone-v0.3 from the standalone GitHub Actions workflow, install Dirt5MotionBlur.addon64, and start the game with its normal TAA. Open ReShade's DIRT 5 Motion Blur tab. Start with shutter 1/150 s, intensity 150%, length 100%, 32 samples, depth rejection 50%. All five settings are live. Try 48–64 taps only after confirming performance.
 
 Do not install the standalone and DLSS addons together yet: both use D3D12 queue/barrier hooks, so simultaneous operation is not verified or supported. A guard checks the standard DLSS module filename. This version does not replace the motion-vector shader or inject surface IDs; specialized wheel rotation treatment is not present. Native per-pixel camera/object velocity is reconstructed from the game's motion/depth/camera inputs.
 
 ## Rendering and fallback
 
-The verified TAA dispatch supplies motion, depth, camera constants and native history. At an isolated composite submission with verified resource states, save the clean history rectangle, prepare native motion/depth, render a centered jittered bilinear shutter into history, run the original composite, then restore the clean history. Both extra command lists are recorded before submission. Unsupported frame or resource-state layouts retain the game's original output. Logs report guarded fallbacks and successful command submissions. The original TAA dispatch is not replaced. Resource-state assumptions, copy/restore ordering, frame coverage, actual image quality and compilation require in-game/CI verification.
+The verified TAA dispatch supplies motion, depth, camera constants and native history. At a submission with the composite as its first list with verified resource states, save the clean history rectangle, prepare native motion/depth, render a centered jittered bilinear shutter into history, run the original composite, then restore the clean history. Both extra command lists are recorded before submission, then inserted before and immediately after the first composite list within a single ExecuteCommandLists call. Remaining game lists retain their order. The composite must be first and TAA must remain in a preceding submission. Other state guards remain. Logs include the batch count when falling back. Unsupported frame or resource-state layouts retain the game's original output. Logs report guarded fallbacks and successful command submissions. The original TAA dispatch is not replaced. Resource-state assumptions, copy/restore ordering, frame coverage, actual image quality and compilation require in-game/CI verification.
 
 The kernel follows the archived [FF7 Remake reference](https://github.com/takagiginjo/Shader-References/blob/main/FF7-Remake-DX11/blur.hlsl), source blob ce2e16463111f89def9232f49b80b4b7439f67e5. DiRT 5's native depth and velocity encoding replace UE-specific decoding; stable spatial noise avoids additional temporal flicker after TAA. Normalized depth and motion rejection is experimental.
 
@@ -19,3 +19,5 @@ The kernel follows the archived [FF7 Remake reference](https://github.com/takagi
 Run Build DiRT 5 Standalone Motion Blur in GitHub Actions. Dependencies: ReShade 6.8.0, MinHook 1.3.4, Windows SDK and DXC. No NVIDIA SDK or runtime is needed. Original project third-party notices apply.
 
 Supports both DIRT5.exe and game_release.exe (Xbox/UWP). Initialization diagnostics distinguish executable rejection from DLSS addon conflicts. This change addresses startup only; gameplay rendering remains to be verified.
+
+V0.2 logs showed repeated isolated-submission rejection and successful staging in later gameplay. V0.3 permits multi-list batches when the composite is first; does not relax the verified history/depth guards. Compilation and in-game validation pending.
