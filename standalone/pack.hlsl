@@ -146,6 +146,23 @@ void main(uint3 thread : SV_DispatchThreadID) {
     const float centerDepth=DistanceAt(rp);
     float3 sum=0.0;float total=0.0;float nominal=0.0;
     const float rejection=saturate(float(RejectionPercent)/100.0);
+    // Thin foreground: both opposite neighbors are farther away, while
+    // moving in a compatible direction. Avoid relaxing broad silhouettes.
+    float thin=0.0;
+    if(rejection>0.0 && !wheel && abs(tagged.w)<2.0 && length(motion)>1.0){
+        const int2 hi=int2(renderSize)-1;
+        [unroll] for(int axis=0;axis<2;++axis){
+            const int2 stepPixel=axis==0?int2(1,0):int2(0,1);
+            const int2 a=clamp(rp-stepPixel,int2(0,0),hi);
+            const int2 b=clamp(rp+stepPixel,int2(0,0),hi);
+            const float da=DistanceAt(a),db=DistanceAt(b);
+            const float2 va=MotionPixels.Load(int3(a,0)),vb=MotionPixels.Load(int3(b,0));
+            const float depthGap=min(da,db)/max(centerDepth,1e-4)-1.0;
+            const float agreement=1.0-smoothstep(0.25,0.75,length(va-vb)/max(2.0,max(length(va),length(vb))));
+            const float aligned=saturate(dot(normalize(motion), (va+vb)/max(length(va+vb),1e-4)));
+            thin=max(thin,smoothstep(0.12,0.65,depthGap)*agreement*smoothstep(0.45,0.9,aligned));
+        }
+    }
     [loop] for(int i=0;i<n;++i) {
         const float t=(float(i)+0.5+jitter)/float(n)-0.5;
         // Smooth shutter tails; keep the original uniform shutter at rejection=0.
@@ -172,8 +189,14 @@ void main(uint3 thread : SV_DispatchThreadID) {
             // Near and far disocclusions both matter, not only foreground.
             boundary=max(foreground,max(depthEdge*0.75,motionEdge*0.85));
             const float joint=max(boundary,depthEdge*motionEdge);
+            // Only relax farther taps on thin, coherently moving geometry.
+            // Nearer occluders and conflicting directions keep full rejection.
+            const float farther=smoothstep(0.05,0.30,max(0.0,(d-centerDepth)/max(centerDepth,1e-4)));
+            const float direction=saturate(dot(motion,v)/max(length(motion)*length(v),1e-4));
+            const float relax=thin*farther*smoothstep(0.45,0.9,direction);
             const float keep=1.0-saturate(joint);
-            weight=lerp(1.0,max(0.005,keep*keep),rejection);
+            weight=lerp(1.0,max(0.005,keep*keep),rejection*(1.0-0.65*relax));
+            boundary*=1.0-0.75*relax;
         }
         weight*=surfaceWeight*shutter;
         // Avoid interpolating a rejected surface into an accepted one near
