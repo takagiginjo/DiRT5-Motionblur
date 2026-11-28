@@ -1,3 +1,4 @@
+#include <utility>
 #include <windows.h>
 #include <d3d12.h>
 #include <imgui.h>
@@ -231,7 +232,7 @@ void LoadSettings(const std::wstring& directory) {
 
 void DrawSettings(effect_runtime*) {
     constexpr const char* modes[]{"Stock TAA", "DLAA / DLSS (automatic)", "Unfiltered RGB (diagnostic)"};
-    ImGui::TextUnformatted("DIRT 5 DLSS v1.15b Independent Blur + Native Sharpening");
+    ImGui::TextUnformatted("DIRT 5 DLSS v1.16 Startup Trace");
     if (ImGui::Checkbox("Native sharpening (restart required)", &native_sharpen_pending)) {
         reshade::set_config_value(nullptr, kSettingsSection, "NativeSharpening", native_sharpen_pending);
     }
@@ -1131,20 +1132,44 @@ std::shared_ptr<dirt5::Frame> StageFrame(DeviceData& data, const ListData& list,
         }
         return false;
     };
-    if (!has_input_transition(color.image, resource_usage::unordered_access, D3D12_RESOURCE_BARRIER_FLAG_NONE) ||
-        (!has_input_transition(motion.image, resource_usage::render_target, D3D12_RESOURCE_BARRIER_FLAG_END_ONLY) &&
-         !has_input_transition(motion.image, resource_usage::render_target, D3D12_RESOURCE_BARRIER_FLAG_NONE)) ||
-        depth.type != descriptor_type::texture_shader_resource_view || depth.view.format != format::r32_float_x8_uint ||
-        motion.type != descriptor_type::texture_shader_resource_view || motion.view.format != format::r16g16b16a16_float ||
-        !IsTexture(Native<ID3D12Resource>(depth.image), DXGI_FORMAT_R32G8X24_TYPELESS) ||
-        (Native<ID3D12Resource>(depth.image)->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0 ||
-        !IsTexture(Native<ID3D12Resource>(motion.image), DXGI_FORMAT_R16G16B16A16_FLOAT) ||
-        !data.generations.contains(batch.buffer.handle) || !data.generations.contains(view.buffer.handle) ||
-        ((batch.offset | view.offset) % D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT) != 0) return {};
+    // Diagnostic only: preserve every original acceptance condition.
+    auto reject = [&](const char* reason) -> std::shared_ptr<dirt5::Frame> {
+        if (data.matches <= 10 || data.matches % 600 == 0) {
+            char line[256];
+            std::snprintf(line, sizeof(line), "[Dirt5DLAA] StageFrame reject #%u: %s", data.matches, reason);
+            reshade::log::message(reshade::log::level::info, line);
+            for (uint32_t i = 0; i < list.barrier_count; ++i) {
+                const auto& t = list.barriers[i];
+                if (t.image != color.image && t.image != motion.image && t.image != depth.image && t.image != history.image) continue;
+                std::snprintf(line, sizeof(line), "[Dirt5DLAA] Stage barrier %s before=%X after=%X flags=%X whole=%d",
+                    t.image == color.image ? "color" : t.image == motion.image ? "motion" : t.image == depth.image ? "depth" : "history",
+                    static_cast<unsigned>(t.before), static_cast<unsigned>(t.after), static_cast<unsigned>(t.flags), int(t.whole_resource));
+                reshade::log::message(reshade::log::level::info, line);
+            }
+            for (const auto& entry : {std::pair<const char*, resource>{"color", color.image}, {"depth", depth.image}, {"motion", motion.image}, {"history", history.image}}) {
+                if (!entry.second.handle) continue;
+                const auto d = Native<ID3D12Resource>(entry.second)->GetDesc();
+                std::snprintf(line, sizeof(line), "[Dirt5DLAA] Stage texture %s %llu x %u format=%u flags=%X",
+                    entry.first, static_cast<unsigned long long>(d.Width), d.Height, static_cast<unsigned>(d.Format), static_cast<unsigned>(d.Flags));
+                reshade::log::message(reshade::log::level::info, line);
+            }
+        }
+        return {};
+    };
+    if (!has_input_transition(color.image, resource_usage::unordered_access, D3D12_RESOURCE_BARRIER_FLAG_NONE)) return reject("color-transition");
+    if (!has_input_transition(motion.image, resource_usage::render_target, D3D12_RESOURCE_BARRIER_FLAG_END_ONLY) &&
+        !has_input_transition(motion.image, resource_usage::render_target, D3D12_RESOURCE_BARRIER_FLAG_NONE)) return reject("motion-transition");
+    if (depth.type != descriptor_type::texture_shader_resource_view || depth.view.format != format::r32_float_x8_uint) return reject("depth-view");
+    if (motion.type != descriptor_type::texture_shader_resource_view || motion.view.format != format::r16g16b16a16_float) return reject("motion-view");
+    if (!IsTexture(Native<ID3D12Resource>(depth.image), DXGI_FORMAT_R32G8X24_TYPELESS)) return reject("depth-texture");
+    if ((Native<ID3D12Resource>(depth.image)->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0) return reject("depth-flags");
+    if (!IsTexture(Native<ID3D12Resource>(motion.image), DXGI_FORMAT_R16G16B16A16_FLOAT)) return reject("motion-texture");
+    if (!data.generations.contains(batch.buffer.handle) || !data.generations.contains(view.buffer.handle)) return reject("constant-generation");
+    if (((batch.offset | view.offset) % D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT) != 0) return reject("constant-alignment");
     if (data.dlaa_queue) {
         auto& trace = data.trace_queues.at(data.dlaa_queue);
         if (trace.renderer) {
-            if (trace.renderer->Disabled()) return {};
+            if (trace.renderer->Disabled()) return reject("renderer-disabled");
             trace.renderer->Prune();
         }
     }
@@ -1160,16 +1185,16 @@ std::shared_ptr<dirt5::Frame> StageFrame(DeviceData& data, const ListData& list,
         }
     }
     if (!staging) {
-        if (data.staging_pool.size() >= 8) return {};
+        if (data.staging_pool.size() >= 8) return reject("staging-pool-full");
         dirt5::ComPtr<ID3D12Device> device;
-        if (FAILED(native->GetDevice(IID_PPV_ARGS(&device)))) return {};
+        if (FAILED(native->GetDevice(IID_PPV_ARGS(&device)))) return reject("get-device");
         staging = std::make_shared<dirt5::Staging>();
         staging->color_size = size;
         staging->motion_size = motion_size;
         constexpr auto copy = D3D12_RESOURCE_STATE_COPY_DEST;
         constexpr auto none = D3D12_RESOURCE_FLAG_NONE;
         if (!dirt5::Texture(device.Get(), DXGI_FORMAT_R11G11B10_FLOAT, copy, none, staging->color.GetAddressOf(), size) ||
-            !dirt5::Texture(device.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, copy, none, staging->motion.GetAddressOf(), motion_size)) return {};
+            !dirt5::Texture(device.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, copy, none, staging->motion.GetAddressOf(), motion_size)) return reject("staging-allocation");
         data.staging_pool.push_back(staging);
     }
     auto frame = std::make_shared<dirt5::Frame>();
@@ -1420,9 +1445,9 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon, HMODULE reshade_m
     Events<true>();
     reshade::register_overlay(kSettingsTab, DrawSettings);
     reshade::log::message(reshade::log::level::info,
-        enable_dlaa ? "[Dirt5DLAA] Initialized v1.15b Independent Blur + Native Sharpening (automatic DLAA / DLSS)." :
-        pass_through ? "[Dirt5DLAA] Initialized v1.15b Independent Blur + Native Sharpening (experimental color pass-through)." :
-                       "[Dirt5DLAA] Initialized v1.15b Independent Blur + Native Sharpening (stock TAA).");
+        enable_dlaa ? "[Dirt5DLAA] Initialized v1.16 Startup Trace (automatic DLAA / DLSS)." :
+        pass_through ? "[Dirt5DLAA] Initialized v1.16 Startup Trace (experimental color pass-through)." :
+                       "[Dirt5DLAA] Initialized v1.16 Startup Trace (stock TAA).");
     if (capture_frames) {
         char line[96];
         std::snprintf(line, sizeof(line), "[Dirt5DLAA] Sharpening=%d (0-100).", sharpening.load(std::memory_order_relaxed));
