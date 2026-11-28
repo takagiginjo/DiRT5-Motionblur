@@ -5,6 +5,15 @@
 Texture2D<float3> CleanHistory : register(t0);
 Texture2D<float2> MotionPixels : register(t1);
 Texture2D<float> SceneDepth : register(t2);
+Texture2D<float4> TaggedMotion : register(t3);
+struct InstancePose {
+    float4 currentX, currentY, currentZ;
+    float4 previousX, previousY, previousZ;
+    float4 unused0, unused1;
+    float2 unused2;
+};
+StructuredBuffer<InstancePose> InstancePoses : register(t4);
+
 RWTexture2D<float3> HistoryColor : register(u0);
 SamplerState LinearClamp : register(s0);
 cbuffer PackSettings : register(b2) {
@@ -22,6 +31,64 @@ cbuffer PackSettings : register(b2) {
     uint SampleLimit;
     uint RejectionPercent;
 };
+struct WheelSpin {
+    float3 radial;
+    float3 tangent;
+    float angle;
+};
+
+WheelSpin FindWheelSpin(float id, float3 position, float3 motion) {
+    WheelSpin spin = (WheelSpin)0;
+    if (abs(id) < 2.0) return spin;
+
+    uint count, stride;
+    InstancePoses.GetDimensions(count, stride);
+    const uint halfId = f32tof16(id);
+    const uint instance = ((halfId & 0x7fff) - 0x4000) * 2 + (halfId >> 15);
+    if (count <= 1 || instance >= count) return spin;
+
+    const InstancePose pose = InstancePoses[instance];
+    const float3 currentCenter = float3(pose.currentX.w, pose.currentY.w, pose.currentZ.w);
+    const float3 previousCenter = float3(pose.previousX.w, pose.previousY.w, pose.previousZ.w);
+    const float3x3 currentBasis = float3x3(pose.currentX.xyz, pose.currentY.xyz, pose.currentZ.xyz);
+    const float3x3 previousBasis = float3x3(pose.previousX.xyz, pose.previousY.xyz, pose.previousZ.xyz);
+    const float3 axle = mul(currentBasis, float3(1, 0, 0));
+    const float3 previousAxle = mul(previousBasis, float3(1, 0, 0));
+    const float3 up = mul(currentBasis, float3(0, 1, 0));
+    const float3 previousUp = mul(previousBasis, float3(0, 1, 0));
+    const float3 forward = mul(currentBasis, float3(0, 0, 1));
+    const float3 lengths = float3(dot(axle, axle), dot(up, up), dot(forward, forward));
+    if (!all(abs(lengths - 1.0) < 0.05) || dot(axle, previousAxle) < 0.985) return spin;
+
+    const float sine = dot(previousUp, forward);
+    const float cosine = dot(previousUp, up);
+    const float angle = atan2(sine, cosine);
+    if (!(abs(angle) > 0.12 && abs(angle) < 2.8)) return spin;
+
+    // Reject unrelated draws and mismatched base-instance tags. The wheel
+    // mesh is centered on the X axis of a rigid transform at this scale.
+    const float3 local = mul(position - (currentCenter - WorldOrigin.xyz), currentBasis);
+    const float radiusSquared = dot(local.yz, local.yz);
+    if (!(abs(local.x) < 0.45 && radiusSquared < 0.64)) return spin;
+    const float3 predictedMotion = (currentCenter - previousCenter) +
+        mul(currentBasis, local) - mul(previousBasis, local);
+    const float3 error = predictedMotion - motion;
+    if (!(dot(error, error) < 0.0025)) return spin;
+
+    spin.radial = mul(currentBasis, float3(0, local.y, local.z));
+    spin.tangent = mul(currentBasis, float3(0, -local.z, local.y));
+    spin.angle = angle;
+    return spin;
+}
+
+float2 SpinUV(float3 current, float2 currentNdc, WheelSpin spin, float angle) {
+    float sine, cosine;
+    sincos(angle, sine, cosine);
+    const float3 offset = spin.radial * (cosine - 1.0) + spin.tangent * sine;
+    const float3 clip = current + ProjectCurrentOffset(offset);
+    return (clip.xy / clip.z - currentNdc) * float2(0.5, -0.5);
+}
+
 float DistanceAt(int2 p) {
     float iz=InverseViewZ(SceneDepth.Load(int3(p,0)));
     return isfinite(iz) && abs(iz)>1e-8 ? min(abs(1.0/iz),1e8) : 1e8;
@@ -40,18 +107,37 @@ void main(uint3 thread : SV_DispatchThreadID) {
     const int2 rp=min(int2(uv*float2(renderSize)),int2(renderSize)-1);
     const float2 motion=MotionPixels.Load(int3(rp,0));
     float2 delta=motion/float2(renderSize)*BlurScale;
+    const float4 tagged=TaggedMotion.Load(int3(rp+int2(RenderOrigin),0));
+    const float inverseZ=InverseViewZ(SceneDepth.Load(int3(rp,0)));
+    const float2 renderUV=(float2(rp)+0.5)/float2(renderSize);
+    const float2 ndc=CurrentNdc(renderUV);
+    const float3 current=float3(ndc,1.0)/max(-inverseZ,1e-8);
+    WheelSpin spin=(WheelSpin)0;
+    if(inverseZ<0.0 && isfinite(inverseZ) && abs(tagged.w)>=2.0)
+        spin=FindWheelSpin(tagged.w,CameraOrigin.xyz+ViewOffset(renderUV,inverseZ),tagged.xyz);
+    const bool wheel=spin.angle!=0.0;
+    // A shorter rotational exposure, independent of scenery length.
+    const float angle=spin.angle*BlurScale*0.35;
+    if(wheel) delta=SpinUV(current,ndc,spin,angle);
     float span=length(delta*float2(historySize));
     if(!all(isfinite(delta))||!isfinite(span)||span<1.0){HistoryColor[target]=center;return;}
     const float cap=0.035*float(HistoryHeight)*clamp(BlurLength,0.25,4.0);
-    delta*=min(1.0,cap/max(span,1e-6));
+    const float limit=wheel?min(cap,0.008*float(HistoryHeight)):cap;
+    const float spanScale=min(1.0,limit/max(span,1e-6));
+    delta*=spanScale;
     const int n=clamp(int(SampleLimit),8,64);
     const float jitter=RemakeNoise(thread.xy)-0.5;
     const float centerDepth=DistanceAt(rp);
     float3 sum=0.0;float total=0.0;
     [loop] for(int i=0;i<n;++i) {
         const float t=(float(i)+0.5+jitter)/float(n)-0.5;
-        const float2 tap=uv+delta*t;
+        const float2 tap=wheel?uv+SpinUV(current,ndc,spin,angle*spanScale*t):uv+delta*t;
         if(any(tap<0.0)||any(tap>=1.0))continue;
+        if(!all(isfinite(tap)))continue;
+        if(wheel){
+            const int2 q=min(int2(tap*float2(renderSize)),int2(renderSize)-1);
+            if(TaggedMotion.Load(int3(q+int2(RenderOrigin),0)).w!=tagged.w)continue;
+        }
         float weight=1.0;
         [branch] if(RejectionPercent>0u){
             const int2 q=min(int2(tap*float2(renderSize)),int2(renderSize)-1);
