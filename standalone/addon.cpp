@@ -94,6 +94,7 @@ struct ReadyFrame {
     dirt5::Rect render, history;
     int preset = 0;
     bool instances_readable = false;
+    bool direct_motion_readable = false;
 };
 struct QueueTrace {
     std::unordered_map<uint64_t, std::unordered_map<uint64_t, UploadSnapshot>> uploads;
@@ -191,7 +192,7 @@ void LoadSettings() {
     load("Rejection",motion_blur_rejection,0,100);
 }
 void DrawSettings(effect_runtime*) {
-    ImGui::TextUnformatted("DIRT 5 Motion Blur v0.7 - standalone Remake renderer");
+    ImGui::TextUnformatted("DIRT 5 Motion Blur v0.9-experimental - standalone Remake renderer");
     ImGui::TextUnformatted("Stock TAA; no DLSS or NVIDIA runtime required.");
     if (OtherAddonPresent()) ImGui::TextUnformatted("Remove Dirt5DLSS.addon64 before using this experimental build.");
     int exposure=motion_blur.load();
@@ -481,6 +482,10 @@ void TraceSubmission(command_queue* queue, command_list* cmd) {
                         submission.ready.history = batch->batch.history;
                         const resource depth{reinterpret_cast<uintptr_t>(taa.frame->depth.Get())};
                         submission.ready.depth_readable = PreservedAfterTaa(*list, depth, taa.transition_count);
+                        if(taa.frame->direct_motion){
+                            const resource motion{reinterpret_cast<uintptr_t>(taa.frame->direct_motion.Get())};
+                            submission.ready.direct_motion_readable = PreservedAfterTaa(*list,motion,taa.transition_count);
+                        }
                         if (taa.frame->instances) {
                             const resource instances{reinterpret_cast<uintptr_t>(taa.frame->instances.Get())};
                             submission.ready.instances_readable = PreservedAfterTaa(*list, instances, taa.transition_count);
@@ -612,6 +617,9 @@ void STDMETHODCALLTYPE ExecuteHook(ID3D12CommandQueue* queue, UINT count, ID3D12
         else if (contains_taa) failure = "TAA and composite in one submission";
         else if (!entry.restore_verified) failure = "unverified history restore state";
         else if (!ready.frame) failure = "no staged frame with verified jitter";
+        else if (ready.frame->direct_motion && (!ready.direct_motion_readable ||
+                 !ready.submission_serial || serial != ready.submission_serial + 1))
+            failure = "direct motion SRV not preserved to next composite";
         else if (reinterpret_cast<uintptr_t>(ready.frame->history.Get()) != entry.final_history.handle) failure = "history mismatch";
         else {
             const resource depth{reinterpret_cast<uintptr_t>(ready.frame->depth.Get())};
@@ -636,7 +644,7 @@ void STDMETHODCALLTYPE ExecuteHook(ID3D12CommandQueue* queue, UINT count, ID3D12
                     ++trace.evaluated;
                     if(trace.evaluated<=10||trace.evaluated%600==0) {
                         char line[180];
-                        std::snprintf(line,sizeof(line),"[Dirt5MotionBlur] Standalone Remake blur submitted #%u; clean TAA history restored.",trace.evaluated);
+                        std::snprintf(line,sizeof(line),"[Dirt5MotionBlur] Standalone Remake blur submitted #%u; clean TAA history restored; motion=%s.",trace.evaluated,ready.frame->direct_motion ? "direct-SRV" : "staged-copy");
                         reshade::log::message(reshade::log::level::info,line);
                     }
                 }
@@ -1034,14 +1042,19 @@ std::shared_ptr<dirt5::Frame> StageFrame(DeviceData& data, const ListData& list,
         }
         return false;
     };
+    const bool use_direct_motion = !legacy_motion && !alternative_motion();
     const char* stage_reason=nullptr;
     if (!has_input_transition(color.image, resource_usage::unordered_access, D3D12_RESOURCE_BARRIER_FLAG_NONE)) stage_reason="color barrier";
-    else if (!legacy_motion && !alternative_motion()) stage_reason="motion state not proven";
     else if (depth.type != descriptor_type::texture_shader_resource_view || depth.view.format != format::r32_float_x8_uint) stage_reason="depth view";
     else if (motion.type != descriptor_type::texture_shader_resource_view || motion.view.format != format::r16g16b16a16_float) stage_reason="motion view";
     else if (!IsTexture(Native<ID3D12Resource>(depth.image), DXGI_FORMAT_R32G8X24_TYPELESS) ||
         (Native<ID3D12Resource>(depth.image)->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0) stage_reason="depth resource";
     else if (!IsTexture(Native<ID3D12Resource>(motion.image), DXGI_FORMAT_R16G16B16A16_FLOAT)) stage_reason="motion resource";
+    else if (use_direct_motion && (list.incomplete_transitions ||
+        motion.view.type != resource_view_type::texture_2d ||
+        motion.view.texture.first_level != 0 ||
+        (motion.view.texture.levels != 1 && motion.view.texture.levels != UINT32_MAX)))
+        stage_reason="direct motion view or tracking incomplete";
     else if (!data.generations.contains(batch.buffer.handle) || !data.generations.contains(view.buffer.handle)) stage_reason="constant generation";
     else if (((batch.offset | view.offset) % D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT) != 0) stage_reason="constant alignment";
     if(stage_reason){
@@ -1086,6 +1099,7 @@ std::shared_ptr<dirt5::Frame> StageFrame(DeviceData& data, const ListData& list,
     auto frame = std::make_shared<dirt5::Frame>();
     frame->staging = std::move(staging);
     frame->history = Native<ID3D12Resource>(history.image);
+    if(use_direct_motion) frame->direct_motion = Native<ID3D12Resource>(motion.image);
     frame->depth = Native<ID3D12Resource>(depth.image);
     frame->batch = Native<ID3D12Resource>(batch.buffer);
     frame->view = Native<ID3D12Resource>(view.buffer);
@@ -1104,7 +1118,7 @@ std::shared_ptr<dirt5::Frame> StageFrame(DeviceData& data, const ListData& list,
         }
     }
     dirt5::CopyInput(native, Native<ID3D12Resource>(color.image), frame->staging->color.Get());
-    dirt5::CopyInput(native, Native<ID3D12Resource>(motion.image), frame->staging->motion.Get());
+    if(!use_direct_motion) dirt5::CopyInput(native, Native<ID3D12Resource>(motion.image), frame->staging->motion.Get());
     return frame;
 }
 
@@ -1308,7 +1322,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon,HMODULE reshade_mo
     enable_blur=true;
     Events<true>();
     reshade::register_overlay(kSettingsTab,DrawSettings);
-    reshade::log::message(reshade::log::level::info,"[Dirt5MotionBlur] Standalone v0.7 initialized; no NGX, stock TAA retained.");
+    reshade::log::message(reshade::log::level::info,"[Dirt5MotionBlur] Standalone v0.9-experimental initialized; no NGX, stock TAA retained.");
     return true;
 }
 extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon,HMODULE reshade_module) {
