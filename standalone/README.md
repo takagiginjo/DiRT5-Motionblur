@@ -1,10 +1,10 @@
-# DiRT 5 Standalone Motion Blur v0.1
+# DiRT 5 Standalone Motion Blur v0.2
 
 Experimental independent ReShade DX12 add-on. Requires ReShade 6.8.0 full addon support and stock DiRT 5 TAA. Does **not** use or link NVIDIA NGX, DLSS, DLAA, or RenoDX. The existing DLSS addon remains unchanged.
 
 ## First test
 
-Remove the existing Dirt5DLSS.addon64 from the game directory for this test (keep it as backup). Download Dirt5MotionBlur-Standalone-v0.1 from the standalone GitHub Actions workflow, install Dirt5MotionBlur.addon64, and start the game with its normal TAA. Open ReShade's DIRT 5 Motion Blur tab. Start with shutter 1/150 s, intensity 150%, length 100%, 32 samples, depth rejection 50%. All five settings are live. Try 48–64 taps only after confirming performance.
+Remove the existing Dirt5DLSS.addon64 from the game directory for this test (keep it as backup). Download Dirt5MotionBlur-Standalone-v0.2 from the standalone GitHub Actions workflow, install Dirt5MotionBlur.addon64, and start the game with its normal TAA. Open ReShade's DIRT 5 Motion Blur tab. Start with shutter 1/150 s, intensity 150%, length 100%, 32 samples, depth rejection 50%. All five settings are live. Try 48–64 taps only after confirming performance.
 
 Do not install the standalone and DLSS addons together yet: both use D3D12 queue/barrier hooks, so simultaneous operation is not verified or supported. A guard checks the standard DLSS module filename. This version does not replace the motion-vector shader or inject surface IDs; specialized wheel rotation treatment is not present. Native per-pixel camera/object velocity is reconstructed from the game's motion/depth/camera inputs.
 
@@ -17,3 +17,5 @@ The kernel follows the archived [FF7 Remake reference](https://github.com/takagi
 ## Build
 
 Run Build DiRT 5 Standalone Motion Blur in GitHub Actions. Dependencies: ReShade 6.8.0, MinHook 1.3.4, Windows SDK and DXC. No NVIDIA SDK or runtime is needed. Original project third-party notices apply.
+
+Supports both DIRT5.exe and game_release.exe (Xbox/UWP). Initialization diagnostics distinguish executable rejection from DLSS addon conflicts. This change addresses startup only; gameplay rendering remains to be verified.
