@@ -191,7 +191,7 @@ void LoadSettings() {
     load("Rejection",motion_blur_rejection,0,100);
 }
 void DrawSettings(effect_runtime*) {
-    ImGui::TextUnformatted("DIRT 5 Motion Blur v0.6 - standalone Remake renderer");
+    ImGui::TextUnformatted("DIRT 5 Motion Blur v0.7 - standalone Remake renderer");
     ImGui::TextUnformatted("Stock TAA; no DLSS or NVIDIA runtime required.");
     if (OtherAddonPresent()) ImGui::TextUnformatted("Remove Dirt5DLSS.addon64 before using this experimental build.");
     int exposure=motion_blur.load();
@@ -224,8 +224,6 @@ struct PendingSubmission {
     std::vector<resource> final_depth;
     bool taa = false;
     bool restore_verified = false;
-    std::vector<Transition> diagnostic_transitions;
-    bool diagnostic_incomplete = false;
     D3D12_RESOURCE_STATES history_post_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 };
 thread_local std::vector<PendingSubmission> pending;
@@ -430,15 +428,13 @@ bool PreservedAfterTaa(const ListData& list, resource input, size_t first) {
 
 void TraceSubmission(command_queue* queue, command_list* cmd) {
     auto* list = Data<ListData>(cmd);
-    if (!list) return;
+    if (!list || (list->trace_commands.empty() && !list->final_history.handle)) return;
     auto* data = Data<DeviceData>(cmd->get_device());
     const std::scoped_lock lock(data->mutex);
     auto& trace = data->trace_queues[queue];
     PendingSubmission submission{
         reinterpret_cast<ID3D12CommandQueue*>(static_cast<uintptr_t>(queue->get_native())),
         reinterpret_cast<ID3D12CommandList*>(static_cast<uintptr_t>(cmd->get_native())), data, queue};
-    submission.diagnostic_transitions = list->native_transitions;
-    submission.diagnostic_incomplete = list->incomplete_transitions;
     // Keep copies by submission order. Recording runs on several worker threads.
     for (const auto& entry : list->trace_commands) {
         if (const auto* copy = std::get_if<ConstantCopy>(&entry)) {
@@ -506,7 +502,7 @@ void TraceSubmission(command_queue* queue, command_list* cmd) {
         }
         trace.uploads.clear();
     }
-    if (!enable_blur || !native_queue_hook_ready.load()) return;
+    if (!enable_blur || !native_queue_hook_ready.load() || (!submission.taa && !list->final_history.handle)) return;
     if (list->final_history.handle) {
         submission.final_history = list->final_history;
         // A single complete composite list must leave history in a known
@@ -594,23 +590,6 @@ void STDMETHODCALLTYPE ExecuteHook(ID3D12CommandQueue* queue, UINT count, ID3D12
     auto* proxy = batch.front().proxy;
     auto& trace = data.trace_queues[proxy];
     const bool contains_taa = std::any_of(batch.begin(), batch.end(), [](const auto& entry) { return entry.taa; });
-    // Diagnostic only: inspect submitted-list order, never use recording order
-    // from different worker threads as proof of resource state.
-    if (contains_taa && (data.matches<=12 || data.matches%600==0)) {
-        unsigned index=0;
-        for(const auto& entry:batch) {
-            char line[240];
-            std::snprintf(line,sizeof(line),"[Dirt5MotionBlur] Queue trace serial=%llu list=%u taa=%d transitions=%zu incomplete=%d",
-                static_cast<unsigned long long>(serial),index++,int(entry.taa),entry.diagnostic_transitions.size(),int(entry.diagnostic_incomplete));
-            reshade::log::message(reshade::log::level::info,line);
-            for(const auto& t:entry.diagnostic_transitions) {
-                if(t.before!=resource_usage::render_target && t.after!=resource_usage::shader_resource_non_pixel) continue;
-                std::snprintf(line,sizeof(line),"[Dirt5MotionBlur] Queue barrier image=%llX before=%X after=%X flags=%u whole=%d",
-                    static_cast<unsigned long long>(t.image.handle),static_cast<unsigned>(t.before),static_cast<unsigned>(t.after),static_cast<unsigned>(t.flags),int(t.whole_resource));
-                reshade::log::message(reshade::log::level::info,line);
-            }
-        }
-    }
     if (!data.dlaa_queue && contains_taa && queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) data.dlaa_queue = proxy;
     if (data.dlaa_queue != proxy) {
         original_execute(queue, count, lists);
@@ -1041,23 +1020,23 @@ std::shared_ptr<dirt5::Frame> StageFrame(DeviceData& data, const ListData& list,
         }
         return false;
     };
-    // The last barrier call is not necessarily the one that completed motion.
-    // Inspect the full recorded list in reverse, rejecting ambiguous transitions.
-    const auto motion_ready = [&]() {
-        if (list.incomplete_transitions) return false;
-        for (auto it=list.native_transitions.rbegin();it!=list.native_transitions.rend();++it) {
-            if (!it->image.handle) return false;
-            if (it->image!=motion.image) continue;
-            return it->whole_resource &&
-                it->after==resource_usage::shader_resource_non_pixel &&
-                (it->flags==D3D12_RESOURCE_BARRIER_FLAG_NONE ||
-                 it->flags==D3D12_RESOURCE_BARRIER_FLAG_END_ONLY);
+    // Preserve the tested v0.5 fast path exactly. For a cold start,
+    // accept a completed local transition only if it is the last known
+    // transition for this resource, with no ambiguous aliasing.
+    const bool legacy_motion=has_input_transition(motion.image, resource_usage::render_target, D3D12_RESOURCE_BARRIER_FLAG_END_ONLY);
+    const auto alternative_motion = [&]() {
+        if(list.incomplete_transitions) return false;
+        for(auto it=list.native_transitions.rbegin();it!=list.native_transitions.rend();++it){
+            if(!it->image.handle)return false;
+            if(it->image!=motion.image)continue;
+            return it->whole_resource && it->after==resource_usage::shader_resource_non_pixel &&
+                (it->flags==D3D12_RESOURCE_BARRIER_FLAG_NONE || it->flags==D3D12_RESOURCE_BARRIER_FLAG_END_ONLY);
         }
         return false;
     };
     const char* stage_reason=nullptr;
     if (!has_input_transition(color.image, resource_usage::unordered_access, D3D12_RESOURCE_BARRIER_FLAG_NONE)) stage_reason="color barrier";
-    else if (!motion_ready()) stage_reason="motion state not proven in TAA list";
+    else if (!legacy_motion && !alternative_motion()) stage_reason="motion state not proven";
     else if (depth.type != descriptor_type::texture_shader_resource_view || depth.view.format != format::r32_float_x8_uint) stage_reason="depth view";
     else if (motion.type != descriptor_type::texture_shader_resource_view || motion.view.format != format::r16g16b16a16_float) stage_reason="motion view";
     else if (!IsTexture(Native<ID3D12Resource>(depth.image), DXGI_FORMAT_R32G8X24_TYPELESS) ||
@@ -1066,15 +1045,10 @@ std::shared_ptr<dirt5::Frame> StageFrame(DeviceData& data, const ListData& list,
     else if (!data.generations.contains(batch.buffer.handle) || !data.generations.contains(view.buffer.handle)) stage_reason="constant generation";
     else if (((batch.offset | view.offset) % D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT) != 0) stage_reason="constant alignment";
     if(stage_reason){
-        if(data.matches<=12 || data.matches%600==0){
+        if(data.matches<=2 || data.matches%3600==0){
             char line[256];
             std::snprintf(line,sizeof(line),"[Dirt5MotionBlur] Stage rejected: %s; barriers=%u incomplete=%d",stage_reason,list.barrier_count,int(list.incomplete_transitions));
             reshade::log::message(reshade::log::level::info,line);
-            for(const auto& t:list.native_transitions){
-                if(t.image!=motion.image && t.image!=color.image)continue;
-                std::snprintf(line,sizeof(line),"[Dirt5MotionBlur] Input barrier %s before=%X after=%X flags=%u whole=%d",t.image==motion.image?"motion":"color",static_cast<unsigned>(t.before),static_cast<unsigned>(t.after),static_cast<unsigned>(t.flags),int(t.whole_resource));
-                reshade::log::message(reshade::log::level::info,line);
-            }
         }
         return {};
     }
@@ -1334,7 +1308,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon,HMODULE reshade_mo
     enable_blur=true;
     Events<true>();
     reshade::register_overlay(kSettingsTab,DrawSettings);
-    reshade::log::message(reshade::log::level::info,"[Dirt5MotionBlur] Standalone v0.6 initialized; no NGX, stock TAA retained.");
+    reshade::log::message(reshade::log::level::info,"[Dirt5MotionBlur] Standalone v0.7 initialized; no NGX, stock TAA retained.");
     return true;
 }
 extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon,HMODULE reshade_module) {
