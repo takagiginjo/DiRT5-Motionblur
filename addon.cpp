@@ -232,7 +232,7 @@ void LoadSettings(const std::wstring& directory) {
 
 void DrawSettings(effect_runtime*) {
     constexpr const char* modes[]{"Stock TAA", "DLAA / DLSS (automatic)", "Unfiltered RGB (diagnostic)"};
-    ImGui::TextUnformatted("DIRT 5 DLSS v1.16 Startup Trace");
+    ImGui::TextUnformatted("DIRT 5 DLSS v1.17 Startup Barrier Recovery + Particle Experiment");
     if (ImGui::Checkbox("Native sharpening (restart required)", &native_sharpen_pending)) {
         reshade::set_config_value(nullptr, kSettingsSection, "NativeSharpening", native_sharpen_pending);
     }
@@ -1157,8 +1157,27 @@ std::shared_ptr<dirt5::Frame> StageFrame(DeviceData& data, const ListData& list,
         return {};
     };
     if (!has_input_transition(color.image, resource_usage::unordered_access, D3D12_RESOURCE_BARRIER_FLAG_NONE)) return reject("color-transition");
-    if (!has_input_transition(motion.image, resource_usage::render_target, D3D12_RESOURCE_BARRIER_FLAG_END_ONLY) &&
-        !has_input_transition(motion.image, resource_usage::render_target, D3D12_RESOURCE_BARRIER_FLAG_NONE)) return reject("motion-transition");
+    const bool immediateMotion = has_input_transition(motion.image, resource_usage::render_target, D3D12_RESOURCE_BARRIER_FLAG_END_ONLY) ||
+        has_input_transition(motion.image, resource_usage::render_target, D3D12_RESOURCE_BARRIER_FLAG_NONE);
+    if (!immediateMotion) {
+        // The startup renderer can transition motion earlier than the final
+        // TAA barrier batch. Inspect the latest known transition in this list,
+        // not just the most recent ResourceBarrier call.
+        bool readable = false;
+        if (!list.incomplete_transitions && motion.image.handle) {
+            for (auto it = list.native_transitions.rbegin(); it != list.native_transitions.rend(); ++it) {
+                if (!it->image.handle) break; // wildcard aliasing: state unknown
+                if (it->image != motion.image) continue;
+                readable = it->whole_resource &&
+                    (it->flags == D3D12_RESOURCE_BARRIER_FLAG_NONE || it->flags == D3D12_RESOURCE_BARRIER_FLAG_END_ONLY) &&
+                    it->after == resource_usage::shader_resource_non_pixel;
+                break;
+            }
+        }
+        if (!readable) return reject("motion-transition-not-proven-in-list");
+        if (data.matches <= 10 || data.matches % 600 == 0)
+            reshade::log::message(reshade::log::level::info, "[Dirt5DLAA] Startup motion state recovered from earlier command-list transition.");
+    }
     if (depth.type != descriptor_type::texture_shader_resource_view || depth.view.format != format::r32_float_x8_uint) return reject("depth-view");
     if (motion.type != descriptor_type::texture_shader_resource_view || motion.view.format != format::r16g16b16a16_float) return reject("motion-view");
     if (!IsTexture(Native<ID3D12Resource>(depth.image), DXGI_FORMAT_R32G8X24_TYPELESS)) return reject("depth-texture");
