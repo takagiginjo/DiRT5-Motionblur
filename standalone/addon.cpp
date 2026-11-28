@@ -191,7 +191,7 @@ void LoadSettings() {
     load("Rejection",motion_blur_rejection,0,100);
 }
 void DrawSettings(effect_runtime*) {
-    ImGui::TextUnformatted("DIRT 5 Motion Blur v0.4 - standalone Remake renderer");
+    ImGui::TextUnformatted("DIRT 5 Motion Blur v0.5 - standalone Remake renderer");
     ImGui::TextUnformatted("Stock TAA; no DLSS or NVIDIA runtime required.");
     if (OtherAddonPresent()) ImGui::TextUnformatted("Remove Dirt5DLSS.addon64 before using this experimental build.");
     int exposure=motion_blur.load();
@@ -1020,15 +1020,30 @@ std::shared_ptr<dirt5::Frame> StageFrame(DeviceData& data, const ListData& list,
         }
         return false;
     };
-    if (!has_input_transition(color.image, resource_usage::unordered_access, D3D12_RESOURCE_BARRIER_FLAG_NONE) ||
-        !has_input_transition(motion.image, resource_usage::render_target, D3D12_RESOURCE_BARRIER_FLAG_END_ONLY) ||
-        depth.type != descriptor_type::texture_shader_resource_view || depth.view.format != format::r32_float_x8_uint ||
-        motion.type != descriptor_type::texture_shader_resource_view || motion.view.format != format::r16g16b16a16_float ||
-        !IsTexture(Native<ID3D12Resource>(depth.image), DXGI_FORMAT_R32G8X24_TYPELESS) ||
-        (Native<ID3D12Resource>(depth.image)->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0 ||
-        !IsTexture(Native<ID3D12Resource>(motion.image), DXGI_FORMAT_R16G16B16A16_FLOAT) ||
-        !data.generations.contains(batch.buffer.handle) || !data.generations.contains(view.buffer.handle) ||
-        ((batch.offset | view.offset) % D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT) != 0) return {};
+    const char* stage_reason=nullptr;
+    if (!has_input_transition(color.image, resource_usage::unordered_access, D3D12_RESOURCE_BARRIER_FLAG_NONE)) stage_reason="color barrier";
+    else if (!has_input_transition(motion.image, resource_usage::render_target, D3D12_RESOURCE_BARRIER_FLAG_END_ONLY)) stage_reason="motion barrier (expected split END_ONLY)";
+    else if (depth.type != descriptor_type::texture_shader_resource_view || depth.view.format != format::r32_float_x8_uint) stage_reason="depth view";
+    else if (motion.type != descriptor_type::texture_shader_resource_view || motion.view.format != format::r16g16b16a16_float) stage_reason="motion view";
+    else if (!IsTexture(Native<ID3D12Resource>(depth.image), DXGI_FORMAT_R32G8X24_TYPELESS) ||
+        (Native<ID3D12Resource>(depth.image)->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0) stage_reason="depth resource";
+    else if (!IsTexture(Native<ID3D12Resource>(motion.image), DXGI_FORMAT_R16G16B16A16_FLOAT)) stage_reason="motion resource";
+    else if (!data.generations.contains(batch.buffer.handle) || !data.generations.contains(view.buffer.handle)) stage_reason="constant generation";
+    else if (((batch.offset | view.offset) % D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT) != 0) stage_reason="constant alignment";
+    if(stage_reason){
+        if(data.matches<=12 || data.matches%600==0){
+            char line[256];
+            std::snprintf(line,sizeof(line),"[Dirt5MotionBlur] Stage rejected: %s; barriers=%u incomplete=%d",stage_reason,list.barrier_count,int(list.incomplete_transitions));
+            reshade::log::message(reshade::log::level::info,line);
+            for(uint32_t i=0;i<list.barrier_count;++i){
+                const auto& t=list.barriers[i];
+                if(t.image!=motion.image && t.image!=color.image)continue;
+                std::snprintf(line,sizeof(line),"[Dirt5MotionBlur] Input barrier %s before=%X after=%X flags=%u whole=%d",t.image==motion.image?"motion":"color",static_cast<unsigned>(t.before),static_cast<unsigned>(t.after),static_cast<unsigned>(t.flags),int(t.whole_resource));
+                reshade::log::message(reshade::log::level::info,line);
+            }
+        }
+        return {};
+    }
     if (data.dlaa_queue) {
         auto& trace = data.trace_queues.at(data.dlaa_queue);
         if (trace.renderer) {
@@ -1285,7 +1300,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon,HMODULE reshade_mo
     enable_blur=true;
     Events<true>();
     reshade::register_overlay(kSettingsTab,DrawSettings);
-    reshade::log::message(reshade::log::level::info,"[Dirt5MotionBlur] Standalone v0.4 initialized; no NGX, stock TAA retained.");
+    reshade::log::message(reshade::log::level::info,"[Dirt5MotionBlur] Standalone v0.5 initialized; no NGX, stock TAA retained.");
     return true;
 }
 extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon,HMODULE reshade_module) {
