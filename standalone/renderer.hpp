@@ -76,6 +76,7 @@ inline constexpr UINT kInstanceStride = 136;
 struct Frame {
     std::shared_ptr<Staging> staging;
     ComPtr<ID3D12Resource> depth, history, batch, view;
+    ComPtr<ID3D12Resource> direct_motion; // fallback: read native TAA SRV without COPY_SOURCE
     UINT64 batch_offset = 0, view_offset = 0;
     ComPtr<ID3D12Resource> instances;
     UINT instance_count = 0;
@@ -157,10 +158,10 @@ public:
         constexpr auto src = D3D12_RESOURCE_STATE_COPY_SOURCE;
         constexpr auto dst = D3D12_RESOURCE_STATE_COPY_DEST;
         D3D12_RESOURCE_BARRIER before[]{
-            Transition(staged_color, dst, read), Transition(staged_motion, dst, read),
-            Transition(native_history, read, src)
+            Transition(staged_color, dst, read), Transition(native_history, read, src),
+            Transition(staged_motion, dst, read)
         };
-        list->ResourceBarrier(static_cast<UINT>(std::size(before)), before);
+        list->ResourceBarrier(frame->direct_motion ? 2u : 3u, before);
         D3D12_TEXTURE_COPY_LOCATION game_image{}, scratch_image{};
         game_image.pResource = native_history;
         game_image.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
@@ -194,11 +195,12 @@ public:
         list->SetComputeRootConstantBufferView(3, frame->view->GetGPUVirtualAddress() + frame->view_offset);
         Dispatch(list, history.size);
         D3D12_RESOURCE_BARRIER done[]{
-            Transition(staged_motion, read, dst), Transition(clean, read, src),
+            Transition(clean, read, src),
             Transition(native_history, write, read), Transition(slot.motion.Get(), read, write),
-            Transition(slot.depth.Get(), read, write), Transition(slot.color.Get(), read, write)
+            Transition(slot.depth.Get(), read, write), Transition(slot.color.Get(), read, write),
+            Transition(staged_motion, read, dst)
         };
-        list->ResourceBarrier(static_cast<UINT>(std::size(done)), done);
+        list->ResourceBarrier(frame->direct_motion ? 5u : 6u, done);
 
         // Record restoration before submitting anything, so an allocation or
         // recording failure cannot leave a deliberately blurred TAA history.
@@ -347,7 +349,7 @@ private:
             device_->CreateUnorderedAccessView(image, nullptr, &desc, Cpu(slot, index));
         };
         srv(0, frame.depth.Get(), DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS);
-        srv(1, frame.staging->motion.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+        srv(1, (frame.direct_motion ? frame.direct_motion.Get() : frame.staging->motion.Get()), DXGI_FORMAT_R16G16B16A16_FLOAT);
         srv(2, frame.staging->color.Get(), DXGI_FORMAT_R11G11B10_FLOAT);
         uav(3, slot.motion.Get(), DXGI_FORMAT_R16G16_FLOAT);
         uav(4, slot.depth.Get(), DXGI_FORMAT_R32_FLOAT);
@@ -355,7 +357,7 @@ private:
         srv(6, slot.output.Get(), DXGI_FORMAT_R11G11B10_FLOAT);
         srv(7, slot.motion.Get(), DXGI_FORMAT_R16G16_FLOAT);
         srv(8, slot.depth.Get(), DXGI_FORMAT_R32_FLOAT);
-        srv(9, frame.staging->motion.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+        srv(9, (frame.direct_motion ? frame.direct_motion.Get() : frame.staging->motion.Get()), DXGI_FORMAT_R16G16B16A16_FLOAT);
         D3D12_SHADER_RESOURCE_VIEW_DESC instances{};
         instances.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
         instances.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
