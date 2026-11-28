@@ -190,7 +190,7 @@ void LoadSettings() {
     load("Rejection",motion_blur_rejection,0,100);
 }
 void DrawSettings(effect_runtime*) {
-    ImGui::TextUnformatted("DIRT 5 Motion Blur v0.2 - standalone Remake renderer");
+    ImGui::TextUnformatted("DIRT 5 Motion Blur v0.3 - standalone Remake renderer");
     ImGui::TextUnformatted("Stock TAA; no DLSS or NVIDIA runtime required.");
     if (OtherAddonPresent()) ImGui::TextUnformatted("Remove Dirt5DLSS.addon64 before using this experimental build.");
     int exposure=motion_blur.load();
@@ -607,7 +607,7 @@ void STDMETHODCALLTYPE ExecuteHook(ID3D12CommandQueue* queue, UINT count, ID3D12
         consumed = true;
         auto& ready = trace.ready;
         const char* failure = nullptr;
-        if (count != 1 || entry.list != lists[0]) failure = "composite must be an isolated submission";
+        if (entry.list != lists[0]) failure = "composite not first in batch";
         else if (contains_taa) failure = "TAA and composite in one submission";
         else if (!entry.restore_verified) failure = "unverified history restore state";
         else if (!ready.frame) failure = "no staged frame with verified jitter";
@@ -628,7 +628,7 @@ void STDMETHODCALLTYPE ExecuteHook(ID3D12CommandQueue* queue, UINT count, ID3D12
                 scale=std::min(1.0f,(exposure==1?1.0f/150.0f:1.0f/300.0f)*float(motion_blur_intensity.load())/100.0f/frame_seconds);
             if(scale>0.0f) {
                 submitted=trace.renderer->Run(queue,original_execute,ready.frame,ready.render,ready.history,
-                    entry.history_post_state,lists[0],scale,float(motion_blur_length.load())/100.0f,
+                    entry.history_post_state,count,lists,scale,float(motion_blur_length.load())/100.0f,
                     static_cast<UINT>(motion_blur_samples.load()),static_cast<UINT>(motion_blur_rejection.load()));
                 if(!submitted) failure="standalone renderer or evaluation slot unavailable";
                 else {
@@ -647,7 +647,7 @@ void STDMETHODCALLTYPE ExecuteHook(ID3D12CommandQueue* queue, UINT count, ID3D12
             trace.reset=true;
             if(++trace.fallbacks<=12||trace.fallbacks%600==0) {
                 char line[180];
-                std::snprintf(line,sizeof(line),"[Dirt5MotionBlur] Stock TAA unchanged: %s.",failure);
+                std::snprintf(line,sizeof(line),"[Dirt5MotionBlur] Stock TAA unchanged: %s (batch=%u).",failure,count);
                 reshade::log::message(reshade::log::level::info,line);
             }
         }
@@ -1255,7 +1255,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon,HMODULE reshade_mo
     enable_blur=true;
     Events<true>();
     reshade::register_overlay(kSettingsTab,DrawSettings);
-    reshade::log::message(reshade::log::level::info,"[Dirt5MotionBlur] Standalone v0.2 initialized; no NGX, stock TAA retained.");
+    reshade::log::message(reshade::log::level::info,"[Dirt5MotionBlur] Standalone v0.3 initialized; no NGX, stock TAA retained.");
     return true;
 }
 extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon,HMODULE reshade_module) {
