@@ -4,7 +4,7 @@ Modern camera and per-object motion blur, with optional NVIDIA DLSS Super Resolu
 
 ## Features
 
-- **Vector Motion Blur:** centered velocity-based shutter, adjustable intensity, length, 8–64 samples, and depth/motion rejection. Uses native motion vectors, depth and camera data; includes guarded wheel handling and experimental thin-geometry recovery.
+- **Vector Motion Blur:** centered velocity-based shutter, adjustable intensity, length, 32 fixed samples, and depth/motion rejection. Uses native motion vectors, depth and camera data; includes guarded wheel handling and experimental thin-geometry recovery.
 - **Standalone blur:** works with stock TAA, without NVIDIA NGX or an RTX GPU.
 - **Optional DLSS/DLAA companion:** native render resolution selects DLAA; supported lower render resolutions select DLSS. Live model preset selection (Default, J, K, L, M, F) and sharpening. Preset availability depends on the NVIDIA runtime.
 - **Native CAS bypass:** optional removal of the game's sharpening passes (restart required).
@@ -23,8 +23,8 @@ Modern camera and per-object motion blur, with optional NVIDIA DLSS Super Resolu
 |---|---|
 | Shutter | 1/150 s (long) or 1/300 s (short) |
 | Intensity | 150% |
-| Length limit | 65–100% |
-| Samples | 32–48 |
+| Maximum blur length (multiplier) | 65–100% |
+| Samples | 32 (fixed) |
 | Depth rejection | 50–75% |
 | Native sharpening | Off (restart) |
 
