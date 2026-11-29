@@ -1,4 +1,4 @@
-// Centered shutter adapted from Shader-References/FF7-VectorShutter-DX11/blur.hlsl.
+// Centered shutter adapted from Shader-References/FF7-Remake-DX11/blur.hlsl.
 // Source blob ce2e16463111f89def9232f49b80b4b7439f67e5.
 // Stock TAA history is copied to a separate SRV before this pass.
 #include "reprojection.hlsli"
@@ -97,7 +97,7 @@ float DistanceAt(int2 p) {
     float iz=InverseViewZ(SceneDepth.Load(int3(p,0)));
     return isfinite(iz) && abs(iz)>1e-8 ? min(abs(1.0/iz),1e8) : 1e8;
 }
-float VectorShutterNoise(uint2 p) {
+float VectorNoise(uint2 p) {
     return frac(52.9829189 * frac(dot(float2(p),float2(0.06711056,0.00583715))));
 }
 [numthreads(16,8,1)]
@@ -142,7 +142,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
     const float spanScale=min(1.0,limit/max(span,1e-6));
     delta*=spanScale;
     const int n=clamp(int(SampleLimit),8,64);
-    const float jitter=VectorShutterNoise(thread.xy)-0.5;
+    const float jitter=VectorNoise(thread.xy)-0.5;
     const float centerDepth=DistanceAt(rp);
     float3 sum=0.0;float total=0.0;float nominal=0.0;
     const float rejection=saturate(float(RejectionPercent)/100.0);
