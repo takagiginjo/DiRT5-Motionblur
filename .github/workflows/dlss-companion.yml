@@ -44,7 +44,7 @@ jobs:
           & $dxc.FullName -T cs_6_0 -E main -O3 -WX -Fh "$out/prepare.inc" -Vn kPrepareCS standalone/prepare.hlsl
           if ($LASTEXITCODE) { throw 'Prepare HLSL compile failed' }
           & $dxc.FullName -T cs_6_0 -E main -O3 -WX -Fh "$out/pack.inc" -Vn kPackCS standalone/pack.hlsl
-          if ($LASTEXITCODE) { throw 'VectorShutter HLSL compile failed' }
+          if ($LASTEXITCODE) { throw 'Vector Motion Blur HLSL compile failed' }
           & $dxc.FullName -T ps_6_0 -E main -O3 -WX -Fh "$out/motion-id.inc" -Vn kMotionIdPS standalone/motion-id.hlsl
           if ($LASTEXITCODE) { throw 'Motion ID HLSL compile failed' }
           & $dxc.FullName -T cs_6_0 -E main -O3 -WX -Fh "$out/capture-motion.inc" -Vn kCaptureMotionCS standalone/capture-motion.hlsl
@@ -107,7 +107,7 @@ jobs:
           if ($LASTEXITCODE) { throw 'Companion compilation failed' }
       - uses: actions/upload-artifact@v4
         with:
-          name: Dirt5-VectorShutter-v0.15-DLSS-v0.2
+          name: Dirt5-VectorMotionBlur-v0.15-DLSS-v0.2
           path: |
             build/standalone/Dirt5MotionBlur.addon64
             build/standalone/Dirt5DLSSCompanion.addon64
