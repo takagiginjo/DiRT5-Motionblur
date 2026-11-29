@@ -1,10 +1,10 @@
-# DiRT 5 — VectorShutter™ Motion Blur + DLSS
+# DiRT 5 — Vector Motion Blur + DLSS
 
 Modern camera and per-object motion blur, with optional NVIDIA DLSS Super Resolution and DLAA. Two independent ReShade add-ons, one compatible build.
 
 ## Features
 
-- **VectorShutter:** centered velocity-based shutter, adjustable intensity, length, 8–64 samples, and depth/motion rejection. Uses native motion vectors, depth and camera data; includes guarded wheel handling and experimental thin-geometry recovery.
+- **Vector Motion Blur:** centered velocity-based shutter, adjustable intensity, length, 8–64 samples, and depth/motion rejection. Uses native motion vectors, depth and camera data; includes guarded wheel handling and experimental thin-geometry recovery.
 - **Standalone blur:** works with stock TAA, without NVIDIA NGX or an RTX GPU.
 - **Optional DLSS/DLAA companion:** native render resolution selects DLAA; supported lower render resolutions select DLSS. Live model preset selection (Default, J, K, L, M, F) and sharpening. Preset availability depends on the NVIDIA runtime.
 - **Native CAS bypass:** optional removal of the game's sharpening passes (restart required).
@@ -40,7 +40,7 @@ Core v0.14 + companion v0.2 is the tested CAS baseline; current core v0.15 adds 
 
 ## Credits
 
-Thank you to **RokkuDayo** for the original DiRT 5 DLSS/motion blur implementation and inspiration. Thanks also to the RenoDX, ReShade, MinHook, NVIDIA DLSS SDK and Driveclub Recomp contributors. VectorShutter is our evolving cross-game sampling implementation, adapted from our earlier FF7 motion blur work; it is not a claim of ownership over third-party code. See [third-party notices](licenses/).
+Thank you to **RokkuDayo** for the original DiRT 5 DLSS/motion blur implementation and inspiration. Thanks also to the RenoDX, ReShade, MinHook, NVIDIA DLSS SDK and Driveclub Recomp contributors. Vector Motion Blur is our evolving cross-game sampling implementation, adapted from our earlier FF7 motion blur work; it is not a claim of ownership over third-party code. See [third-party notices](licenses/).
 
 Built with AI-assisted development (ChatGPT/Codex). Unofficial community modification; not affiliated with the game developer or NVIDIA.
 
