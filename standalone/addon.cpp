@@ -226,9 +226,9 @@ void LoadSettings() {
     load("Rejection",motion_blur_rejection,0,100);
 }
 void DrawSettings(effect_runtime*) {
-    ImGui::TextUnformatted("DIRT 5 Motion Blur v0.15-thin-geometry - standalone Remake renderer");
-    ImGui::TextUnformatted("Stock TAA; no DLSS or NVIDIA runtime required.");
-    if (OtherAddonPresent()) ImGui::TextUnformatted("Remove Dirt5DLSS.addon64 before using this experimental build.");
+    ImGui::TextUnformatted("DIRT 5 Motion Blur v0.15-thin-geometry - VectorShutter renderer");
+    ImGui::TextUnformatted("Stock TAA supported; optional DLSS companion available.");
+    if (OtherAddonPresent()) ImGui::TextUnformatted("Remove Dirt5DLSS.addon64 before using VectorShutter.");
     if(ImGui::Checkbox("Native sharpening (restart required)",&native_sharpen_pending))
         reshade::set_config_value(nullptr,kSettingsSection,"NativeSharpening",native_sharpen_pending);
     ImGui::Text("Native CAS: %s (%u substitutions)",native_sharpen_active?"stock":"bypass requested",native_sharpen_patches.load());
@@ -748,7 +748,7 @@ void STDMETHODCALLTYPE ExecuteHook(ID3D12CommandQueue* queue, UINT count, ID3D12
                     ++trace.evaluated;
                     if(trace.evaluated<=10||trace.evaluated%600==0) {
                         char line[180];
-                        std::snprintf(line,sizeof(line),"[Dirt5MotionBlur] Standalone Remake blur submitted #%u; clean TAA history restored; motion=%s.",trace.evaluated,ready.frame->shader_captured?"TAA-shader-capture":"staged-copy");
+                        std::snprintf(line,sizeof(line),"[Dirt5MotionBlur] VectorShutter blur submitted #%u; clean TAA history restored; motion=%s.",trace.evaluated,ready.frame->shader_captured?"TAA-shader-capture":"staged-copy");
                         reshade::log::message(reshade::log::level::info,line);
                     }
                 }
