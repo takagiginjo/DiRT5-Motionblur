@@ -224,7 +224,7 @@ void LoadSettings() {
     load("Rejection",motion_blur_rejection,0,100);
 }
 void DrawSettings(effect_runtime*) {
-    ImGui::TextUnformatted("DIRT 5 Motion Blur v0.19-bidirectional-vehicle-boundary - Vector Motion Blur renderer");
+    ImGui::TextUnformatted("DIRT 5 Motion Blur v0.20-vehicle-light-protection - Vector Motion Blur renderer");
     ImGui::TextUnformatted("Stock TAA supported; optional DLSS companion available.");
     if (OtherAddonPresent()) ImGui::TextUnformatted("Remove Dirt5DLSS.addon64 before using Vector Motion Blur.");
     if(ImGui::Checkbox("Native sharpening (restart required)",&native_sharpen_pending))
@@ -1518,7 +1518,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon,HMODULE reshade_mo
     enable_blur=true;
     Events<true>();
     reshade::register_overlay(kSettingsTab,DrawSettings);
-    reshade::log::message(reshade::log::level::info,"[Dirt5MotionBlur] Standalone v0.19-bidirectional-vehicle-boundary initialized; no NGX, stock TAA retained.");
+    reshade::log::message(reshade::log::level::info,"[Dirt5MotionBlur] Standalone v0.20-vehicle-light-protection initialized; no NGX, stock TAA retained.");
     return true;
 }
 extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon,HMODULE reshade_module) {

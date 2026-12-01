@@ -136,6 +136,17 @@ float TapVehicle(int2 p,uint2 renderSize,float4 tag) {
     WheelSpin spin=FindWheelSpin(tag.w,pos,tag.xyz);
     return max(smoothstep(0.15,0.65,body),smoothstep(0.10,0.65,spin.confidence));
 }
+// Relative HDR peak contrast rather than an absolute brightness threshold:
+ // exposure changes should not turn ordinary sunlit scenery into a light mask.
+float LightContrast(float3 a,float3 b) {
+    a=max(a,0.0); b=max(b,0.0);
+    float pa=max(a.r,max(a.g,a.b)),pb=max(b.r,max(b.g,b.b));
+    float peak=max(pa,pb);
+    if(peak<1e-5)return 0.0;
+    float relative=abs(pa-pb)/peak;
+    float chroma=max(abs(a.r-b.r),max(abs(a.g-b.g),abs(a.b-b.b)))/peak;
+    return smoothstep(0.45,0.90,max(relative,chroma*0.8));
+}
 float VectorNoise(uint2 p) {
     return frac(52.9829189 * frac(dot(float2(p),float2(0.06711056,0.00583715))));
 }
@@ -209,6 +220,22 @@ void main(uint3 thread : SV_DispatchThreadID) {
             if(tag.w!=tagged.w && abs(tag.w)>=2.0)
                 edgeProtection=max(edgeProtection,0.65*TapVehicle(p,renderSize,tag));
         }
+    }
+    // Separate lamp-like highlights from general rigid body blur. Relative
+    // local peak contrast catches red tail lamps as well as white headlights.
+    // Only vehicle-associated pixels qualify; no global brightness rejection.
+    float centerLight=0.0;
+    if(edgeProtection>0.15){
+        const int2 hp=int2(thread.xy),hi=int2(historySize)-1;
+        float3 c0=max(center,0.0);
+        float peak=max(c0.r,max(c0.g,c0.b));
+        float surround=0.0;
+        [unroll] for(int j=0;j<4;++j){
+            int2 off=j==0?int2(2,0):j==1?int2(-2,0):j==2?int2(0,2):int2(0,-2);
+            float3 nc=max(CleanHistory.Load(int3(clamp(hp+off,int2(0,0),hi),0)),0.0);
+            surround+=max(nc.r,max(nc.g,nc.b))*0.25;
+        }
+        centerLight=edgeProtection*smoothstep(0.20,0.65,max(0.0,peak-surround)/max(peak,1e-5));
     }
     // Thin foreground: both opposite neighbors are farther away, while
     // moving in a compatible direction. Avoid relaxing broad silhouettes.
@@ -305,7 +332,25 @@ void main(uint3 thread : SV_DispatchThreadID) {
         // Bilinear scenery taps maintain continuous thin detail; use point
         // sampling near boundaries primarily for validated spinning wheels.
         const float pointMix=max(max(lerp(0.10*userRejection,wheelRejection,vehicleProtection)*smoothstep(0.15,0.65,boundary),1.0-surfaceWeight),footprintGuard);
-        sum+=lerp(linearColor,pointColor,pointMix)*weight;
+        // Lamp-edge guard: suppress strong color/brightness discontinuities
+        // in both directions only at a classified vehicle or its boundary.
+        // This also catches same-instance lamp/body transitions missed by
+        // the instance boundary test. Leave low-contrast body motion intact.
+        float lampGuard=0.0;
+        const float lightContext=max(max(vehicleProtection,vehicleBoundary),max(edgeProtection,footprintGuard));
+        if(lightContext>0.15){
+            float contrast=LightContrast(center,pointColor);
+            float3 tc=max(pointColor,0.0),cc=max(center,0.0);
+            float tp=max(tc.r,max(tc.g,tc.b)),cp=max(cc.r,max(cc.g,cc.b));
+            float brightTap=smoothstep(0.45,0.90,max(0.0,tp-cp)/max(tp,1e-5));
+            // A bright incoming sample must be vehicle-associated, not just
+            // an arbitrary bright patch of scenery near a vehicle.
+            float tapAssociation=tapTag.w==tagged.w?vehicleProtection:vehicleBoundary;
+            float incoming=brightTap*tapAssociation;
+            lampGuard=saturate(max(centerLight,incoming)*contrast);
+            weight*=1.0-0.92*lampGuard;
+        }
+        sum+=lerp(linearColor,pointColor,max(pointMix,lampGuard))*weight;
         total+=weight;
     }
     const float3 filtered=total>1e-5?sum/total:center;
