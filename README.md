@@ -47,3 +47,6 @@ Built with AI-assisted development (ChatGPT/Codex). Unofficial community modific
 ## Build
 
 Use [GitHub Actions](https://github.com/takagiginjo/DiRT5-Motionblur/actions/workflows/dlss-companion.yml). The workflow builds both x64 add-ons with pinned dependencies. Legacy implementations are preserved in Git history and the archive branch.
+
+## v0.16 experimental grass recovery
+Thin-geometry eligibility now uses verified wheel spin confidence instead of excluding all instance-tagged pixels. Recovery fades out by confidence 0.25. Slightly lower thin foreground depth/direction thresholds and increase coherent farther-tap relaxation from 65% to 72%. Wheel cross-instance surface rejection reduced by 10% of confidence (full confidence retains 10% surface weight before existing depth/motion rejection). Wheel angular exposure 35%, wheel cap 0.8% height, global depth/motion rejection, 32 samples, DLSS companion and native sharpening bypass otherwise unchanged. Hypothesis: some sharp grass is excluded by the broad instance-tag gate. Not confirmed; test for grass/fence improvement and wheel halos/trailing. Build and runtime unverified. Rollback branch known-good/v0.15-before-grass-recovery.

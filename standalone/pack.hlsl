@@ -149,7 +149,9 @@ void main(uint3 thread : SV_DispatchThreadID) {
     // Thin foreground: both opposite neighbors are farther away, while
     // moving in a compatible direction. Avoid relaxing broad silhouettes.
     float thin=0.0;
-    if(rejection>0.0 && !wheel && abs(tagged.w)<2.0 && length(motion)>1.0){
+    // Some scenery shares instance tags with wheels. Use verified spin confidence
+    // rather than tag magnitude alone to gate thin-geometry recovery.
+    if(rejection>0.0 && spin.confidence<0.25 && length(motion)>1.0){
         const int2 hi=int2(renderSize)-1;
         [unroll] for(int axis=0;axis<2;++axis){
             const int2 stepPixel=axis==0?int2(1,0):int2(0,1);
@@ -160,9 +162,10 @@ void main(uint3 thread : SV_DispatchThreadID) {
             const float depthGap=min(da,db)/max(centerDepth,1e-4)-1.0;
             const float agreement=1.0-smoothstep(0.25,0.75,length(va-vb)/max(2.0,max(length(va),length(vb))));
             const float aligned=saturate(dot(normalize(motion), (va+vb)/max(length(va+vb),1e-4)));
-            thin=max(thin,smoothstep(0.12,0.65,depthGap)*agreement*smoothstep(0.45,0.9,aligned));
+            thin=max(thin,smoothstep(0.09,0.55,depthGap)*agreement*smoothstep(0.40,0.85,aligned));
         }
     }
+    thin*=1.0-smoothstep(0.0,0.25,spin.confidence);
     [loop] for(int i=0;i<n;++i) {
         const float t=(float(i)+0.5+jitter)/float(n)-0.5;
         // Smooth shutter tails; keep the original uniform shutter at rejection=0.
@@ -174,7 +177,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
         float surfaceWeight=1.0;
         if(wheel){
             const int2 q=min(int2(tap*float2(renderSize)),int2(renderSize)-1);
-            if(TaggedMotion.Load(int3(q+int2(RenderOrigin),0)).w!=tagged.w)surfaceWeight=1.0-spin.confidence;
+            if(TaggedMotion.Load(int3(q+int2(RenderOrigin),0)).w!=tagged.w)surfaceWeight=1.0-0.90*spin.confidence;
         }
         float weight=1.0;
         float boundary=0.0;
@@ -195,7 +198,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
             const float direction=saturate(dot(motion,v)/max(length(motion)*length(v),1e-4));
             const float relax=thin*farther*smoothstep(0.45,0.9,direction);
             const float keep=1.0-saturate(joint);
-            weight=lerp(1.0,max(0.005,keep*keep),rejection*(1.0-0.65*relax));
+            weight=lerp(1.0,max(0.005,keep*keep),rejection*(1.0-0.72*relax));
             boundary*=1.0-0.75*relax;
         }
         weight*=surfaceWeight*shutter;
