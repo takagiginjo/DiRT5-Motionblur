@@ -124,6 +124,18 @@ float DistanceAt(int2 p) {
     float iz=InverseViewZ(SceneDepth.Load(int3(p,0)));
     return isfinite(iz) && abs(iz)>1e-8 ? min(abs(1.0/iz),1e8) : 1e8;
 }
+// Classify candidate taps only at instance boundaries, using the same
+// rigid-pose evidence as the center. Avoid a second full-screen pass.
+float TapVehicle(int2 p,uint2 renderSize,float4 tag) {
+    if(abs(tag.w)<2.0)return 0.0;
+    float iz=InverseViewZ(SceneDepth.Load(int3(p,0)));
+    if(!isfinite(iz)||iz>=0.0)return 0.0;
+    float2 u=(float2(p)+0.5)/float2(renderSize);
+    float3 pos=CameraOrigin.xyz+ViewOffset(u,iz);
+    float body=VehicleConfidence(tag.w,pos,tag.xyz);
+    WheelSpin spin=FindWheelSpin(tag.w,pos,tag.xyz);
+    return max(smoothstep(0.15,0.65,body),smoothstep(0.10,0.65,spin.confidence));
+}
 float VectorNoise(uint2 p) {
     return frac(52.9829189 * frac(dot(float2(p),float2(0.06711056,0.00583715))));
 }
@@ -184,6 +196,20 @@ void main(uint3 thread : SV_DispatchThreadID) {
     const float sceneryRejection=userRejection*0.35;
     const float wheelRejection=max(0.75,userRejection);
     const float rejection=lerp(sceneryRejection,wheelRejection,vehicleProtection);
+    // Use a one-render-pixel neighborhood for a soft silhouette guard.
+    // Do not promote the background center to a vehicle: only restrict
+    // cross-surface taps, never shorten its exposure or change its filter.
+    float edgeProtection=vehicleProtection;
+    if(vehicleProtection<0.95){
+        const int2 hi=int2(renderSize)-1;
+        [unroll] for(int j=0;j<4;++j){
+            int2 off=j==0?int2(1,0):j==1?int2(-1,0):j==2?int2(0,1):int2(0,-1);
+            int2 p=clamp(rp+off,int2(0,0),hi);
+            float4 tag=TaggedMotion.Load(int3(p+int2(RenderOrigin),0));
+            if(tag.w!=tagged.w && abs(tag.w)>=2.0)
+                edgeProtection=max(edgeProtection,0.65*TapVehicle(p,renderSize,tag));
+        }
+    }
     // Thin foreground: both opposite neighbors are farther away, while
     // moving in a compatible direction. Avoid relaxing broad silhouettes.
     float thin=0.0;
@@ -213,11 +239,36 @@ void main(uint3 thread : SV_DispatchThreadID) {
         if(any(tap<0.0)||any(tap>=1.0))continue;
         if(!all(isfinite(tap)))continue;
         float surfaceWeight=1.0;
-        if(vehicleProtection>0.0){
-            const int2 q=min(int2(tap*float2(renderSize)),int2(renderSize)-1);
-            if(TaggedMotion.Load(int3(q+int2(RenderOrigin),0)).w!=tagged.w)
-                surfaceWeight=1.0-max(wheelProtection,0.85*bodyProtection);
+        float vehicleBoundary=0.0;
+        const int2 tapPixel=min(int2(tap*float2(renderSize)),int2(renderSize)-1);
+        const float4 tapTag=TaggedMotion.Load(int3(tapPixel+int2(RenderOrigin),0));
+        if(tapTag.w!=tagged.w){
+            const float tapVehicle=TapVehicle(tapPixel,renderSize,tapTag);
+            // Strong protection in BOTH directions. Preserve same-instance
+            // motion; a different moving vehicle is also a separate surface.
+            vehicleBoundary=max(vehicleProtection,tapVehicle);
+            surfaceWeight=1.0-max(wheelProtection,0.98*vehicleBoundary);
         }
+        // Reject bilinear footprints that straddle a classified car even
+        // when the nearest render pixel is scenery. Only inspect nearby
+        // tags on potentially mixed footprints.
+        float footprintGuard=0.0;
+        if(vehicleBoundary<0.95){
+            int2 lo=int2(floor(tap*float2(renderSize)-0.5));
+            int2 hi=int2(renderSize)-1;
+            [unroll] for(int k=0;k<4;++k){
+                int2 p=clamp(lo+int2(k&1,k>>1),int2(0,0),hi);
+                float4 tag=TaggedMotion.Load(int3(p+int2(RenderOrigin),0));
+                if(tag.w!=tagged.w && tag.w!=tapTag.w){
+                    footprintGuard=max(footprintGuard, max(vehicleProtection,TapVehicle(p,renderSize,tag)));
+                }
+            }
+        }
+        // Soft edge expansion affects only mismatched taps, not scenery
+        // blur length or the general depth/motion rejection coefficient.
+        if(tapTag.w!=tagged.w && edgeProtection>vehicleProtection && vehicleBoundary>0.0)
+            vehicleBoundary=max(vehicleBoundary,edgeProtection);
+        surfaceWeight=min(surfaceWeight,1.0-0.98*vehicleBoundary);
         float weight=1.0;
         float boundary=0.0;
         [branch] if(rejection>0.0){
@@ -253,7 +304,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
         const float3 pointColor=CleanHistory.Load(int3(hp,0));
         // Bilinear scenery taps maintain continuous thin detail; use point
         // sampling near boundaries primarily for validated spinning wheels.
-        const float pointMix=max(lerp(0.10*userRejection,wheelRejection,vehicleProtection)*smoothstep(0.15,0.65,boundary),1.0-surfaceWeight);
+        const float pointMix=max(max(lerp(0.10*userRejection,wheelRejection,vehicleProtection)*smoothstep(0.15,0.65,boundary),1.0-surfaceWeight),footprintGuard);
         sum+=lerp(linearColor,pointColor,pointMix)*weight;
         total+=weight;
     }
