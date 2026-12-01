@@ -145,7 +145,13 @@ void main(uint3 thread : SV_DispatchThreadID) {
     const float jitter=VectorNoise(thread.xy)-0.5;
     const float centerDepth=DistanceAt(rp);
     float3 sum=0.0;float total=0.0;float nominal=0.0;
-    const float rejection=saturate(float(RejectionPercent)/100.0);
+    const float userRejection=saturate(float(RejectionPercent)/100.0);
+    // Wheel-specific protection is separate from the scenery shutter.
+    // A continuous confidence transition avoids a hard wheel/scenery seam.
+    const float wheelProtection=smoothstep(0.10,0.65,spin.confidence);
+    const float sceneryRejection=userRejection*0.35;
+    const float wheelRejection=max(0.75,userRejection);
+    const float rejection=lerp(sceneryRejection,wheelRejection,wheelProtection);
     // Thin foreground: both opposite neighbors are farther away, while
     // moving in a compatible direction. Avoid relaxing broad silhouettes.
     float thin=0.0;
@@ -177,11 +183,11 @@ void main(uint3 thread : SV_DispatchThreadID) {
         float surfaceWeight=1.0;
         if(wheel){
             const int2 q=min(int2(tap*float2(renderSize)),int2(renderSize)-1);
-            if(TaggedMotion.Load(int3(q+int2(RenderOrigin),0)).w!=tagged.w)surfaceWeight=1.0-0.90*spin.confidence;
+            if(TaggedMotion.Load(int3(q+int2(RenderOrigin),0)).w!=tagged.w)surfaceWeight=1.0-wheelProtection;
         }
         float weight=1.0;
         float boundary=0.0;
-        [branch] if(RejectionPercent>0u){
+        [branch] if(rejection>0.0){
             const int2 q=min(int2(tap*float2(renderSize)),int2(renderSize)-1);
             const float d=DistanceAt(q);
             const float2 v=MotionPixels.Load(int3(q,0));
@@ -198,8 +204,13 @@ void main(uint3 thread : SV_DispatchThreadID) {
             const float direction=saturate(dot(motion,v)/max(length(motion)*length(v),1e-4));
             const float relax=thin*farther*smoothstep(0.45,0.9,direction);
             const float keep=1.0-saturate(joint);
-            weight=lerp(1.0,max(0.005,keep*keep),rejection*(1.0-0.72*relax));
-            boundary*=1.0-0.75*relax;
+            // Non-wheel samples retain a soft contribution even at silhouettes;
+            // keep nearer occluder rejection stronger to limit vehicle halos.
+            const float sceneryWeight=lerp(1.0,max(0.20,keep),sceneryRejection*(1.0-0.80*relax));
+            const float nearGuard=lerp(1.0,0.55,foreground*userRejection);
+            const float wheelWeight=lerp(1.0,max(0.005,keep*keep),wheelRejection);
+            weight=lerp(sceneryWeight*nearGuard,wheelWeight,wheelProtection);
+            boundary*=1.0-0.80*relax;
         }
         weight*=surfaceWeight*shutter;
         // Avoid interpolating a rejected surface into an accepted one near
@@ -207,10 +218,14 @@ void main(uint3 thread : SV_DispatchThreadID) {
         const int2 hp=clamp(int2(tap*float2(historySize)),int2(0,0),int2(historySize)-1);
         const float3 linearColor=CleanHistory.SampleLevel(LinearClamp,tap,0.0);
         const float3 pointColor=CleanHistory.Load(int3(hp,0));
-        sum+=lerp(linearColor,pointColor,rejection*smoothstep(0.15,0.65,boundary))*weight;
+        // Bilinear scenery taps maintain continuous thin detail; use point
+        // sampling near boundaries primarily for validated spinning wheels.
+        const float pointMix=lerp(0.10*userRejection,wheelRejection,wheelProtection)*smoothstep(0.15,0.65,boundary);
+        sum+=lerp(linearColor,pointColor,pointMix)*weight;
         total+=weight;
     }
     const float3 filtered=total>1e-5?sum/total:center;
-    const float coverage=saturate(total/max(2.0,nominal*lerp(0.15,0.30,rejection)));
+    const float coverageThreshold=lerp(0.12,lerp(0.15,0.30,wheelRejection),wheelProtection);
+    const float coverage=saturate(total/max(2.0,nominal*coverageThreshold));
     HistoryColor[target]=clamp(lerp(center,filtered,coverage),0.0,65000.0);
 }
