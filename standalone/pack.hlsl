@@ -85,6 +85,33 @@ WheelSpin FindWheelSpin(float id, float3 position, float3 motion) {
     return spin;
 }
 
+// Approximate moving rigid vehicle surfaces, NOT a generic instance-tag mask.
+// A valid rigid pose, matching local displacement, proximity to its pivot,
+// and meaningful translation are required. No wheel-size restriction here.
+float VehicleConfidence(float id,float3 position,float3 motion) {
+    if(abs(id)<2.0 || !all(isfinite(position)) || !all(isfinite(motion))) return 0.0;
+    uint count,stride; InstancePoses.GetDimensions(count,stride);
+    uint h=f32tof16(id),instance=((h&0x7fff)-0x4000)*2+(h>>15);
+    if(count<=1 || instance>=count) return 0.0;
+    InstancePose p=InstancePoses[instance];
+    float3 cc=float3(p.currentX.w,p.currentY.w,p.currentZ.w);
+    float3 pc=float3(p.previousX.w,p.previousY.w,p.previousZ.w);
+    float3x3 cb=float3x3(p.currentX.xyz,p.currentY.xyz,p.currentZ.xyz);
+    float3x3 pb=float3x3(p.previousX.xyz,p.previousY.xyz,p.previousZ.xyz);
+    float3 x=mul(cb,float3(1,0,0)),y=mul(cb,float3(0,1,0)),z=mul(cb,float3(0,0,1));
+    if(!all(abs(float3(dot(x,x),dot(y,y),dot(z,z))-1.0)<0.08))return 0.0;
+    if(max(abs(dot(x,y)),max(abs(dot(y,z)),abs(dot(z,x))))>0.08)return 0.0;
+    float3 local=mul(position-(cc-WorldOrigin.xyz),cb);
+    if(!all(isfinite(local))||any(abs(local)>float3(4.0,4.0,4.0)))return 0.0;
+    float3 translation=cc-pc;
+    float3 predicted=translation+mul(cb,local)-mul(pb,local);
+    float residual=length(predicted-motion);
+    float travel=length(translation);
+    if(!isfinite(residual)||!isfinite(travel))return 0.0;
+    // Moving rigid objects (including some props) may qualify; foliage with
+    // stationary pivots should not. Smooth thresholds avoid abrupt switching.
+    return smoothstep(0.025,0.12,travel)*(1.0-smoothstep(0.04,0.16,residual));
+}
 float2 SpinUV(float3 current, float2 currentNdc, WheelSpin spin, float angle) {
     float sine, cosine;
     sincos(angle, sine, cosine);
@@ -149,9 +176,14 @@ void main(uint3 thread : SV_DispatchThreadID) {
     // Wheel-specific protection is separate from the scenery shutter.
     // A continuous confidence transition avoids a hard wheel/scenery seam.
     const float wheelProtection=smoothstep(0.10,0.65,spin.confidence);
+    float bodyConfidence=0.0;
+    if(inverseZ<0.0 && isfinite(inverseZ) && abs(tagged.w)>=2.0)
+        bodyConfidence=VehicleConfidence(tagged.w,CameraOrigin.xyz+ViewOffset(renderUV,inverseZ),tagged.xyz);
+    const float bodyProtection=smoothstep(0.15,0.65,bodyConfidence);
+    const float vehicleProtection=max(wheelProtection,bodyProtection);
     const float sceneryRejection=userRejection*0.35;
     const float wheelRejection=max(0.75,userRejection);
-    const float rejection=lerp(sceneryRejection,wheelRejection,wheelProtection);
+    const float rejection=lerp(sceneryRejection,wheelRejection,vehicleProtection);
     // Thin foreground: both opposite neighbors are farther away, while
     // moving in a compatible direction. Avoid relaxing broad silhouettes.
     float thin=0.0;
@@ -171,7 +203,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
             thin=max(thin,smoothstep(0.09,0.55,depthGap)*agreement*smoothstep(0.40,0.85,aligned));
         }
     }
-    thin*=1.0-smoothstep(0.0,0.25,spin.confidence);
+    thin*= (1.0-smoothstep(0.0,0.25,spin.confidence))*(1.0-bodyProtection);
     [loop] for(int i=0;i<n;++i) {
         const float t=(float(i)+0.5+jitter)/float(n)-0.5;
         // Smooth shutter tails; keep the original uniform shutter at rejection=0.
@@ -181,9 +213,10 @@ void main(uint3 thread : SV_DispatchThreadID) {
         if(any(tap<0.0)||any(tap>=1.0))continue;
         if(!all(isfinite(tap)))continue;
         float surfaceWeight=1.0;
-        if(wheel){
+        if(vehicleProtection>0.0){
             const int2 q=min(int2(tap*float2(renderSize)),int2(renderSize)-1);
-            if(TaggedMotion.Load(int3(q+int2(RenderOrigin),0)).w!=tagged.w)surfaceWeight=1.0-wheelProtection;
+            if(TaggedMotion.Load(int3(q+int2(RenderOrigin),0)).w!=tagged.w)
+                surfaceWeight=1.0-max(wheelProtection,0.85*bodyProtection);
         }
         float weight=1.0;
         float boundary=0.0;
@@ -209,7 +242,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
             const float sceneryWeight=lerp(1.0,max(0.20,keep),sceneryRejection*(1.0-0.80*relax));
             const float nearGuard=lerp(1.0,0.55,foreground*userRejection);
             const float wheelWeight=lerp(1.0,max(0.005,keep*keep),wheelRejection);
-            weight=lerp(sceneryWeight*nearGuard,wheelWeight,wheelProtection);
+            weight=lerp(sceneryWeight*nearGuard,wheelWeight,vehicleProtection);
             boundary*=1.0-0.80*relax;
         }
         weight*=surfaceWeight*shutter;
@@ -220,12 +253,12 @@ void main(uint3 thread : SV_DispatchThreadID) {
         const float3 pointColor=CleanHistory.Load(int3(hp,0));
         // Bilinear scenery taps maintain continuous thin detail; use point
         // sampling near boundaries primarily for validated spinning wheels.
-        const float pointMix=lerp(0.10*userRejection,wheelRejection,wheelProtection)*smoothstep(0.15,0.65,boundary);
+        const float pointMix=max(lerp(0.10*userRejection,wheelRejection,vehicleProtection)*smoothstep(0.15,0.65,boundary),1.0-surfaceWeight);
         sum+=lerp(linearColor,pointColor,pointMix)*weight;
         total+=weight;
     }
     const float3 filtered=total>1e-5?sum/total:center;
-    const float coverageThreshold=lerp(0.12,lerp(0.15,0.30,wheelRejection),wheelProtection);
+    const float coverageThreshold=lerp(0.12,lerp(0.15,0.30,wheelRejection),vehicleProtection);
     const float coverage=saturate(total/max(2.0,nominal*coverageThreshold));
     HistoryColor[target]=clamp(lerp(center,filtered,coverage),0.0,65000.0);
 }
