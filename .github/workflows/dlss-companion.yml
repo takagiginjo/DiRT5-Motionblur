@@ -107,7 +107,7 @@ jobs:
           if ($LASTEXITCODE) { throw 'Companion compilation failed' }
       - uses: actions/upload-artifact@v4
         with:
-          name: Dirt5-VectorMotionBlur-v0.20-DLSS-v0.2
+          name: Dirt5-VectorMotionBlur-v0.21-DLSS-v0.2
           path: |
             build/standalone/Dirt5MotionBlur.addon64
             build/standalone/Dirt5DLSSCompanion.addon64

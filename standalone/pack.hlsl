@@ -221,6 +221,26 @@ void main(uint3 thread : SV_DispatchThreadID) {
                 edgeProtection=max(edgeProtection,0.65*TapVehicle(p,renderSize,tag));
         }
     }
+    // Recover uncertain vehicle pixels near a confirmed rigid body. This is
+    // deliberately local and depth-compatible, not a full-screen bright mask.
+    float adjacentBody=0.0;
+    if(vehicleProtection<0.85 && spin.confidence<0.25 && centerDepth<25.0){
+        const int2 hi=int2(renderSize)-1;
+        [unroll] for(int j=0;j<8;++j){
+            int2 off=int2((j%3)-1,(j/3)-1);
+            if(j>=4) off=int2(((j+1)%3)-1,((j+1)/3)-1);
+            int2 p=clamp(rp+off*2,int2(0,0),hi);
+            float4 tag=TaggedMotion.Load(int3(p+int2(RenderOrigin),0));
+            float d=DistanceAt(p);
+            float depthMatch=1.0-smoothstep(0.035,0.15,abs(d-centerDepth)/max(centerDepth,1e-4));
+            adjacentBody=max(adjacentBody,TapVehicle(p,renderSize,tag)*depthMatch);
+        }
+    }
+    // A missing or inconsistent glass tag can otherwise select scenery blur.
+    // Shorten only uncertain, nearby vehicle-associated motion.
+    float uncertainSurface=saturate(adjacentBody*(1.0-vehicleProtection))*(1.0-wheelProtection);
+    float surfaceScale=lerp(1.0,0.22,uncertainSurface);
+    delta*=surfaceScale;
     // Separate lamp-like highlights from general rigid body blur. Relative
     // local peak contrast catches red tail lamps as well as white headlights.
     // Only vehicle-associated pixels qualify; no global brightness rejection.
@@ -337,7 +357,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
         // This also catches same-instance lamp/body transitions missed by
         // the instance boundary test. Leave low-contrast body motion intact.
         float lampGuard=0.0;
-        const float lightContext=max(max(vehicleProtection,vehicleBoundary),max(edgeProtection,footprintGuard));
+        const float lightContext=max(max(vehicleProtection,vehicleBoundary),max(max(edgeProtection,footprintGuard),adjacentBody));
         if(lightContext>0.15){
             float contrast=LightContrast(center,pointColor);
             float3 tc=max(pointColor,0.0),cc=max(center,0.0);
@@ -345,16 +365,30 @@ void main(uint3 thread : SV_DispatchThreadID) {
             float brightTap=smoothstep(0.45,0.90,max(0.0,tp-cp)/max(tp,1e-5));
             // A bright incoming sample must be vehicle-associated, not just
             // an arbitrary bright patch of scenery near a vehicle.
-            float tapAssociation=tapTag.w==tagged.w?vehicleProtection:vehicleBoundary;
+            float tapAssociation=max(tapTag.w==tagged.w?vehicleProtection:vehicleBoundary,adjacentBody*0.8);
             float incoming=brightTap*tapAssociation;
             lampGuard=saturate(max(centerLight,incoming)*contrast);
-            weight*=1.0-0.92*lampGuard;
+            weight*=1.0-smoothstep(0.08,0.55,lampGuard);
         }
-        sum+=lerp(linearColor,pointColor,max(pointMix,lampGuard))*weight;
+        // Test the actual reconstructed-color bilinear footprint instead of
+        // assuming it is identical to the lower-resolution geometry footprint.
+        float historyGuard=0.0;
+        if(lightContext>0.25 && wheelProtection<0.8){
+            int2 lo=int2(floor(tap*float2(historySize)-0.5));
+            int2 hi=int2(historySize)-1;
+            [unroll] for(int k=0;k<4;++k){
+                int2 hp2=clamp(lo+int2(k&1,k>>1),int2(0,0),hi);
+                float3 c2=CleanHistory.Load(int3(hp2,0));
+                historyGuard=max(historyGuard,LightContrast(pointColor,c2)*lightContext);
+            }
+            float contrast=LightContrast(center,pointColor);
+            weight*=1.0-smoothstep(0.35,0.85,contrast*uncertainSurface);
+        }
+        sum+=lerp(linearColor,pointColor,max(max(pointMix,lampGuard),historyGuard))*weight;
         total+=weight;
     }
     const float3 filtered=total>1e-5?sum/total:center;
     const float coverageThreshold=lerp(0.12,lerp(0.15,0.30,wheelRejection),vehicleProtection);
-    const float coverage=saturate(total/max(2.0,nominal*coverageThreshold));
+    const float coverage=saturate(total/max(2.0,nominal*max(coverageThreshold,0.65*max(centerLight,uncertainSurface))));
     HistoryColor[target]=clamp(lerp(center,filtered,coverage),0.0,65000.0);
 }
