@@ -30,6 +30,7 @@ cbuffer PackSettings : register(b2) {
     float BlurLength;
     uint SampleLimit;
     uint RejectionPercent;
+    uint ChromaticAberration;
 };
 struct WheelSpin {
     float3 radial;
@@ -147,6 +148,14 @@ float LightContrast(float3 a,float3 b) {
     float chroma=max(abs(a.r-b.r),max(abs(a.g-b.g),abs(a.b-b.b)))/peak;
     return smoothstep(0.45,0.90,max(relative,chroma*0.8));
 }
+float3 Disperse(float2 uv, float3 c) {
+    if (ChromaticAberration == 0u) return c;
+    float2 r = uv - 0.5;
+    float2 o = r * dot(r,r) * (0.003 * float(ChromaticAberration) / 100.0);
+    c.r = CleanHistory.SampleLevel(LinearClamp,saturate(uv+o),0.0).r;
+    c.b = CleanHistory.SampleLevel(LinearClamp,saturate(uv-o),0.0).b;
+    return c;
+}
 float VectorNoise(uint2 p) {
     return frac(52.9829189 * frac(dot(float2(p),float2(0.06711056,0.00583715))));
 }
@@ -186,7 +195,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
     const float2 linearDelta=delta;
     if(wheel) delta=lerp(linearDelta,SpinUV(current,ndc,spin,angle),spin.confidence);
     float span=length(delta*float2(historySize));
-    if(!all(isfinite(delta))||!isfinite(span)||span<1.0){HistoryColor[target]=center;return;}
+    if(!all(isfinite(delta))||!isfinite(span)||span<1.0){HistoryColor[target]=Disperse(uv,center);return;}
     const float cap=0.035*float(HistoryHeight)*clamp(BlurLength,0.25,4.0);
     const float limit=lerp(cap,min(cap,0.008*float(HistoryHeight)),spin.confidence);
     const float spanScale=min(1.0,limit/max(span,1e-6));
@@ -390,5 +399,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
     const float3 filtered=total>1e-5?sum/total:center;
     const float coverageThreshold=lerp(0.12,lerp(0.15,0.30,wheelRejection),vehicleProtection);
     const float coverage=saturate(total/max(2.0,nominal*max(coverageThreshold,0.65*max(centerLight,uncertainSurface))));
-    HistoryColor[target]=clamp(lerp(center,filtered,coverage),0.0,65000.0);
+    // Add dispersion only once, after the protected blur, rather than per tap.
+    float3 caDelta = Disperse(uv,center) - center;
+    HistoryColor[target]=clamp(lerp(center,filtered,coverage)+caDelta,0.0,65000.0);
 }
