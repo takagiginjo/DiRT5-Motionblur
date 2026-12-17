@@ -194,7 +194,7 @@ public:
     }
     bool Run(ID3D12CommandQueue* queue, ExecuteLists execute, const std::shared_ptr<Frame>& frame,
              Rect render, Rect history, D3D12_RESOURCE_STATES post_state,
-             UINT game_count, ID3D12CommandList* const* game_lists, bool instances_readable, float blur_scale, float blur_length, UINT samples, UINT rejection, float jitter_x, float jitter_y, bool reset) {
+             UINT game_count, ID3D12CommandList* const* game_lists, bool instances_readable, float blur_scale, float blur_length, UINT samples, UINT rejection, UINT ca, float jitter_x, float jitter_y, bool reset) {
         if (disabled_ || !fence_ || !frame || !game_count || !game_lists || (blur_scale <= 0.0f && !CompanionAvailable())) return false;
         if (!render.Fits(frame->staging->color_size) || !history.Fits(Size(frame->history.Get()))) return false;
         Prune();
@@ -274,7 +274,7 @@ public:
         list->SetComputeRootDescriptorTable(0, Gpu(slot, 6));
         const UINT settings[]{dlss?companion_api_->sharpening():0u, history.x, history.y, history.size.width, history.size.height,
             0u, render.size.width, render.size.height, std::bit_cast<UINT>(blur_scale),
-            render.x, render.y, std::bit_cast<UINT>(blur_length), samples, rejection};
+            render.x, render.y, std::bit_cast<UINT>(blur_length), samples, rejection, ca};
         list->SetComputeRoot32BitConstants(1, static_cast<UINT>(std::size(settings)), settings, 0);
         list->SetComputeRootConstantBufferView(2, frame->batch->GetGPUVirtualAddress() + frame->batch_offset);
         list->SetComputeRootConstantBufferView(3, frame->view->GetGPUVirtualAddress() + frame->view_offset);
@@ -358,7 +358,7 @@ private:
             root[3].Constants = {2, 0, 4};
         } else {
             root[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-            root[1].Constants = {2, 0, 14};
+            root[1].Constants = {2, 0, 15};
             root[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
             root[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
             root[3].Descriptor.ShaderRegister = 1;
