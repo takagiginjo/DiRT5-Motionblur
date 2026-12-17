@@ -151,7 +151,7 @@ float LightContrast(float3 a,float3 b) {
 float3 Disperse(float2 uv, float3 c) {
     if (ChromaticAberration == 0u) return c;
     float2 r = uv - 0.5;
-    float2 o = r * dot(r,r) * (0.003 * float(ChromaticAberration) / 100.0);
+    float2 o = r * dot(r,r) * (0.012 * float(ChromaticAberration) / 100.0);
     c.r = CleanHistory.SampleLevel(LinearClamp,saturate(uv+o),0.0).r;
     c.b = CleanHistory.SampleLevel(LinearClamp,saturate(uv-o),0.0).b;
     return c;
