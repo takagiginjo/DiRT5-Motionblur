@@ -191,7 +191,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
     const float limit=lerp(cap,min(cap,0.008*float(HistoryHeight)),spin.confidence);
     const float spanScale=min(1.0,limit/max(span,1e-6));
     delta*=spanScale;
-    const int n=clamp(int(SampleLimit),8,64);
+    const int n=clamp(int(SampleLimit),8,16);
     const float jitter=VectorNoise(thread.xy)-0.5;
     const float centerDepth=DistanceAt(rp);
     float3 sum=0.0;float total=0.0;float nominal=0.0;
