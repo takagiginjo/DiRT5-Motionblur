@@ -148,12 +148,21 @@ float LightContrast(float3 a,float3 b) {
     float chroma=max(abs(a.r-b.r),max(abs(a.g-b.g),abs(a.b-b.b)))/peak;
     return smoothstep(0.45,0.90,max(relative,chroma*0.8));
 }
-float3 Disperse(float2 uv, float3 c) {
+float3 Disperse(float2 uv, float3 c, float pointMix=0.0, float protection=0.0) {
     if (ChromaticAberration == 0u) return c;
     float2 r = uv - 0.5;
-    float2 o = r * dot(r,r) * (0.012 * float(ChromaticAberration) / 100.0);
-    c.r = CleanHistory.SampleLevel(LinearClamp,saturate(uv+o),0.0).r;
-    c.b = CleanHistory.SampleLevel(LinearClamp,saturate(uv-o),0.0).b;
+    float2 o = r * dot(r,r) * (0.006 * float(ChromaticAberration) / 100.0);
+    // Keep CA within the same protected shutter tap and sampling mode.
+    o *= 1.0 - saturate(protection);
+    uint w,h; CleanHistory.GetDimensions(w,h);
+    float2 ru=saturate(uv+o), bu=saturate(uv-o);
+    int2 hi=int2(w,h)-1;
+    float rlin=CleanHistory.SampleLevel(LinearClamp,ru,0.0).r;
+    float blin=CleanHistory.SampleLevel(LinearClamp,bu,0.0).b;
+    float rpt=CleanHistory.Load(int3(clamp(int2(ru*float2(w,h)),int2(0,0),hi),0)).r;
+    float bpt=CleanHistory.Load(int3(clamp(int2(bu*float2(w,h)),int2(0,0),hi),0)).b;
+    float2 dispersed=lerp(float2(rlin,blin),float2(rpt,bpt),pointMix);
+    c.rb=lerp(dispersed,c.rb,saturate(protection));
     return c;
 }
 float VectorNoise(uint2 p) {
@@ -393,13 +402,15 @@ void main(uint3 thread : SV_DispatchThreadID) {
             float contrast=LightContrast(center,pointColor);
             weight*=1.0-smoothstep(0.35,0.85,contrast*uncertainSurface);
         }
-        sum+=lerp(linearColor,pointColor,max(max(pointMix,lampGuard),historyGuard))*weight;
+        const float mixWeight=max(max(pointMix,lampGuard),historyGuard);
+        const float3 tapColor=lerp(linearColor,pointColor,mixWeight);
+        sum+=Disperse(tap,tapColor,mixWeight,saturate(max(max(lampGuard,historyGuard),footprintGuard)))*weight;
         total+=weight;
     }
-    const float3 filtered=total>1e-5?sum/total:center;
+    const float3 dispersedCenter=Disperse(uv,center,0.0,saturate(centerLight));
+    const float3 filtered=total>1e-5?sum/total:dispersedCenter;
     const float coverageThreshold=lerp(0.12,lerp(0.15,0.30,wheelRejection),vehicleProtection);
     const float coverage=saturate(total/max(2.0,nominal*max(coverageThreshold,0.65*max(centerLight,uncertainSurface))));
-    // Add dispersion only once, after the protected blur, rather than per tap.
-    float3 caDelta = Disperse(uv,center) - center;
-    HistoryColor[target]=clamp(lerp(center,filtered,coverage)+caDelta,0.0,65000.0);
+    // Both branches already contain CA; never add sharp-scene RGB after blur.
+    HistoryColor[target]=clamp(lerp(dispersedCenter,filtered,coverage),0.0,65000.0);
 }
