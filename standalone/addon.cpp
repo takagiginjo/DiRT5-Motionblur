@@ -204,6 +204,7 @@ std::atomic_uint motion_view_range{0};
 std::atomic_int motion_blur{1};
 std::atomic_int motion_blur_intensity{150};
 std::atomic_int motion_blur_length{100};
+std::atomic_int motion_blur_quality{0};
 std::atomic_int motion_blur_rejection{50};
 
 constexpr char kSettingsSection[] = "DIRT5_STANDALONE_MOTION_BLUR";
@@ -221,6 +222,7 @@ void LoadSettings() {
     load("Exposure",motion_blur,0,2);
     load("Intensity",motion_blur_intensity,0,400);
     load("Length",motion_blur_length,25,400);
+    load("Quality",motion_blur_quality,0,1);
     load("Rejection",motion_blur_rejection,0,100);
 }
 void DrawSettings(effect_runtime*) {
@@ -234,6 +236,10 @@ void DrawSettings(effect_runtime*) {
     const char* exposures[]{"Off","1/150 s","1/300 s"};
     if(ImGui::Combo("Shutter (live)",&exposure,exposures,3)){
         motion_blur.store(exposure);reshade::set_config_value(nullptr,kSettingsSection,"Exposure",exposure);
+    }
+    int quality=motion_blur_quality.load();
+    if(ImGui::Combo("Motion blur quality",&quality,"Performance (8)\0Quality (16)\0")){
+        motion_blur_quality.store(quality);reshade::set_config_value(nullptr,kSettingsSection,"Quality",quality);
     }
     auto slider=[](const char* label,const char* key,std::atomic_int& value,int lo,int hi,const char* format){
         int v=value.load();
@@ -739,7 +745,7 @@ void STDMETHODCALLTYPE ExecuteHook(ID3D12CommandQueue* queue, UINT count, ID3D12
             if(scale>0.0f || trace.renderer->CompanionAvailable()) {
                 submitted=trace.renderer->Run(queue,original_execute,ready.frame,ready.render,ready.history,
                     entry.history_post_state,count,lists,ready.instances_readable && serial == ready.submission_serial + 1,scale,float(motion_blur_length.load())/100.0f,
-                    32u,static_cast<UINT>(motion_blur_rejection.load()),ready.jitter_x,ready.jitter_y,reset);
+                    motion_blur_quality.load()?16u:8u,static_cast<UINT>(motion_blur_rejection.load()),ready.jitter_x,ready.jitter_y,reset);
                 if(!submitted && scale>0.0f) failure="standalone renderer or evaluation slot unavailable";
                 else if(submitted) {
                     ++trace.evaluated;
