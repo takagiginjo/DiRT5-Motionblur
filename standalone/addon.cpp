@@ -205,6 +205,7 @@ std::atomic_int motion_blur{1};
 std::atomic_int motion_blur_intensity{150};
 std::atomic_int motion_blur_length{100};
 std::atomic_int motion_blur_quality{0};
+std::atomic_int chromatic_aberration{0};
 std::atomic_int motion_blur_rejection{50};
 
 constexpr char kSettingsSection[] = "DIRT5_STANDALONE_MOTION_BLUR";
@@ -223,6 +224,7 @@ void LoadSettings() {
     load("Intensity",motion_blur_intensity,0,400);
     load("Length",motion_blur_length,25,400);
     load("Quality",motion_blur_quality,0,1);
+    load("ChromaticAberration",chromatic_aberration,0,100);
     load("Rejection",motion_blur_rejection,0,100);
 }
 void DrawSettings(effect_runtime*) {
@@ -247,6 +249,7 @@ void DrawSettings(effect_runtime*) {
             value.store(v);reshade::set_config_value(nullptr,kSettingsSection,key,v);
         }
     };
+    slider("Chromatic aberration","ChromaticAberration",chromatic_aberration,0,100,"%d%%");
     slider("Motion blur intensity","Intensity",motion_blur_intensity,0,400,"%d%%");
     slider("Maximum blur length (multiplier)","Length",motion_blur_length,25,400,"%d%%");
     slider("Motion / depth rejection","Rejection",motion_blur_rejection,0,100,"%d%%");
@@ -745,7 +748,7 @@ void STDMETHODCALLTYPE ExecuteHook(ID3D12CommandQueue* queue, UINT count, ID3D12
             if(scale>0.0f || trace.renderer->CompanionAvailable()) {
                 submitted=trace.renderer->Run(queue,original_execute,ready.frame,ready.render,ready.history,
                     entry.history_post_state,count,lists,ready.instances_readable && serial == ready.submission_serial + 1,scale,float(motion_blur_length.load())/100.0f,
-                    motion_blur_quality.load()?16u:8u,static_cast<UINT>(motion_blur_rejection.load()),ready.jitter_x,ready.jitter_y,reset);
+                    motion_blur_quality.load()?16u:8u,static_cast<UINT>(motion_blur_rejection.load()),static_cast<UINT>(chromatic_aberration.load()),ready.jitter_x,ready.jitter_y,reset);
                 if(!submitted && scale>0.0f) failure="standalone renderer or evaluation slot unavailable";
                 else if(submitted) {
                     ++trace.evaluated;
