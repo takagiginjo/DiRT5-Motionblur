@@ -361,7 +361,22 @@ void main(uint3 thread : SV_DispatchThreadID) {
             weight=lerp(sceneryWeight*nearGuard,wheelWeight,vehicleProtection);
             boundary*=1.0-0.80*relax;
         }
-        weight*=surfaceWeight*shutter;
+        // Adaptive vector compatibility in output pixels. This is active even
+        // when the older user rejection slider is at zero, like the HPR test.
+        // Preserve validated wheel motion: its rotational reconstruction is not
+        // directly comparable to the ordinary velocity buffer.
+        const float2 tapMotion=MotionPixels.Load(int3(tapPixel,0));
+        const float2 toOutput=float2(historySize)/float2(renderSize);
+        const float2 centerPx=motion*toOutput;
+        const float2 tapPx=tapMotion*toOutput;
+        float adaptive=1.0;
+        if(all(isfinite(centerPx)) && all(isfinite(tapPx))){
+            const float tolerance=1.5+0.20*max(length(centerPx),length(tapPx));
+            adaptive=1.0-smoothstep(tolerance,3.0*tolerance,length(tapPx-centerPx));
+        }
+        adaptive=lerp(adaptive,1.0,wheelProtection);
+        const float taperedShutter=1.0-0.9*abs(t);
+        weight*=surfaceWeight*shutter*taperedShutter*adaptive;
         // Avoid interpolating a rejected surface into an accepted one near
         // motion/depth boundaries. Interior scenery keeps bilinear sampling.
         const int2 hp=clamp(int2(tap*float2(historySize)),int2(0,0),int2(historySize)-1);
