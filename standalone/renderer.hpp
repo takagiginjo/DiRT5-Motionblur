@@ -194,7 +194,7 @@ public:
     }
     bool Run(ID3D12CommandQueue* queue, ExecuteLists execute, const std::shared_ptr<Frame>& frame,
              Rect render, Rect history, D3D12_RESOURCE_STATES post_state,
-             UINT game_count, ID3D12CommandList* const* game_lists, bool instances_readable, float blur_scale, float blur_length, UINT samples, UINT rejection, UINT ca, float jitter_x, float jitter_y, bool reset) {
+             UINT game_count, ID3D12CommandList* const* game_lists, bool instances_readable, float blur_scale, float blur_length, UINT samples, UINT rejection, UINT ca, UINT disable_legacy_guards, float jitter_x, float jitter_y, bool reset) {
         if (disabled_ || !fence_ || !frame || !game_count || !game_lists || (blur_scale <= 0.0f && !CompanionAvailable())) return false;
         if (!render.Fits(frame->staging->color_size) || !history.Fits(Size(frame->history.Get()))) return false;
         Prune();
@@ -273,7 +273,7 @@ public:
         list->SetPipelineState(pack_.Get());
         list->SetComputeRootDescriptorTable(0, Gpu(slot, 6));
         const UINT settings[]{dlss?companion_api_->sharpening():0u, history.x, history.y, history.size.width, history.size.height,
-            0u, render.size.width, render.size.height, std::bit_cast<UINT>(blur_scale),
+            disable_legacy_guards, render.size.width, render.size.height, std::bit_cast<UINT>(blur_scale),
             render.x, render.y, std::bit_cast<UINT>(blur_length), samples, rejection, ca};
         list->SetComputeRoot32BitConstants(1, static_cast<UINT>(std::size(settings)), settings, 0);
         list->SetComputeRootConstantBufferView(2, frame->batch->GetGPUVirtualAddress() + frame->batch_offset);

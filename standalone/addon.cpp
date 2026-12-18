@@ -207,6 +207,7 @@ std::atomic_int motion_blur_length{100};
 std::atomic_int motion_blur_quality{0};
 std::atomic_int chromatic_aberration{0};
 std::atomic_int motion_blur_rejection{50};
+std::atomic_int legacy_vehicle_guards{1};
 
 constexpr char kSettingsSection[] = "DIRT5_STANDALONE_MOTION_BLUR";
 constexpr char kSettingsTab[] = "Vector Motion Blur";
@@ -226,9 +227,10 @@ void LoadSettings() {
     load("Quality",motion_blur_quality,0,1);
     load("ChromaticAberration",chromatic_aberration,0,100);
     load("Rejection",motion_blur_rejection,0,100);
+    load("LegacyVehicleGuards",legacy_vehicle_guards,0,1);
 }
 void DrawSettings(effect_runtime*) {
-    ImGui::TextUnformatted("DIRT 5 Motion Blur v0.21-glass-light-guard - Vector Motion Blur renderer");
+    ImGui::TextUnformatted("DIRT 5 Adaptive VMB2 - legacy guards toggle - Vector Motion Blur renderer");
     ImGui::TextUnformatted("Stock TAA supported; optional DLSS companion available.");
     if (OtherAddonPresent()) ImGui::TextUnformatted("Remove Dirt5DLSS.addon64 before using Vector Motion Blur.");
     if(ImGui::Checkbox("Native sharpening (restart required)",&native_sharpen_pending))
@@ -253,6 +255,12 @@ void DrawSettings(effect_runtime*) {
     slider("Motion blur intensity","Intensity",motion_blur_intensity,0,400,"%d%%");
     slider("Maximum blur length (multiplier)","Length",motion_blur_length,25,400,"%d%%");
     slider("Motion / depth rejection","Rejection",motion_blur_rejection,0,100,"%d%%");
+    bool guards=legacy_vehicle_guards.load()!=0;
+    if(ImGui::Checkbox("Legacy vehicle / wheel / light guards",&guards)) {
+        legacy_vehicle_guards.store(guards?1:0);
+        reshade::set_config_value(nullptr,kSettingsSection,"LegacyVehicleGuards",guards?1:0);
+    }
+    ImGui::TextUnformatted("Off: adaptive velocity weighting remains; wheel spin exposure remains.");
     ImGui::TextUnformatted("Check ReShade.log for standalone blur submissions / guarded fallback.");
 }
 
@@ -748,7 +756,7 @@ void STDMETHODCALLTYPE ExecuteHook(ID3D12CommandQueue* queue, UINT count, ID3D12
             if(scale>0.0f || trace.renderer->CompanionAvailable()) {
                 submitted=trace.renderer->Run(queue,original_execute,ready.frame,ready.render,ready.history,
                     entry.history_post_state,count,lists,ready.instances_readable && serial == ready.submission_serial + 1,scale,float(motion_blur_length.load())/100.0f,
-                    motion_blur_quality.load()?16u:8u,static_cast<UINT>(motion_blur_rejection.load()),static_cast<UINT>(chromatic_aberration.load()),ready.jitter_x,ready.jitter_y,reset);
+                    motion_blur_quality.load()?16u:8u,static_cast<UINT>(motion_blur_rejection.load()),static_cast<UINT>(chromatic_aberration.load()),legacy_vehicle_guards.load()?0u:1u,ready.jitter_x,ready.jitter_y,reset);
                 if(!submitted && scale>0.0f) failure="standalone renderer or evaluation slot unavailable";
                 else if(submitted) {
                     ++trace.evaluated;

@@ -22,7 +22,7 @@ cbuffer PackSettings : register(b2) {
     uint HistoryY;
     uint HistoryWidth;
     uint HistoryHeight;
-    uint Reserved1;
+    uint DisableLegacyGuards;
     uint RenderWidth;
     uint RenderHeight;
     float BlurScale;
@@ -221,7 +221,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
     if(inverseZ<0.0 && isfinite(inverseZ) && abs(tagged.w)>=2.0)
         bodyConfidence=VehicleConfidence(tagged.w,CameraOrigin.xyz+ViewOffset(renderUV,inverseZ),tagged.xyz);
     const float bodyProtection=smoothstep(0.15,0.65,bodyConfidence);
-    const float vehicleProtection=max(wheelProtection,bodyProtection);
+    const float vehicleProtection=DisableLegacyGuards==0u?max(wheelProtection,bodyProtection):0.0;
     const float sceneryRejection=userRejection*0.35;
     const float wheelRejection=max(0.75,userRejection);
     const float rejection=lerp(sceneryRejection,wheelRejection,vehicleProtection);
@@ -229,7 +229,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
     // Do not promote the background center to a vehicle: only restrict
     // cross-surface taps, never shorten its exposure or change its filter.
     float edgeProtection=vehicleProtection;
-    if(vehicleProtection<0.95){
+    if(DisableLegacyGuards==0u && vehicleProtection<0.95){
         const int2 hi=int2(renderSize)-1;
         [unroll] for(int j=0;j<4;++j){
             int2 off=j==0?int2(1,0):j==1?int2(-1,0):j==2?int2(0,1):int2(0,-1);
@@ -242,7 +242,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
     // Recover uncertain vehicle pixels near a confirmed rigid body. This is
     // deliberately local and depth-compatible, not a full-screen bright mask.
     float adjacentBody=0.0;
-    if(vehicleProtection<0.85 && spin.confidence<0.25 && centerDepth<25.0){
+    if(DisableLegacyGuards==0u && vehicleProtection<0.85 && spin.confidence<0.25 && centerDepth<25.0){
         const int2 hi=int2(renderSize)-1;
         [unroll] for(int j=0;j<8;++j){
             int2 off=int2((j%3)-1,(j/3)-1);
@@ -307,7 +307,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
         float vehicleBoundary=0.0;
         const int2 tapPixel=min(int2(tap*float2(renderSize)),int2(renderSize)-1);
         const float4 tapTag=TaggedMotion.Load(int3(tapPixel+int2(RenderOrigin),0));
-        if(tapTag.w!=tagged.w){
+        if(DisableLegacyGuards==0u && tapTag.w!=tagged.w){
             const float tapVehicle=TapVehicle(tapPixel,renderSize,tapTag);
             // Strong protection in BOTH directions. Preserve same-instance
             // motion; a different moving vehicle is also a separate surface.
@@ -318,7 +318,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
         // when the nearest render pixel is scenery. Only inspect nearby
         // tags on potentially mixed footprints.
         float footprintGuard=0.0;
-        if(vehicleBoundary<0.95){
+        if(DisableLegacyGuards==0u && vehicleBoundary<0.95){
             int2 lo=int2(floor(tap*float2(renderSize)-0.5));
             int2 hi=int2(renderSize)-1;
             [unroll] for(int k=0;k<4;++k){
