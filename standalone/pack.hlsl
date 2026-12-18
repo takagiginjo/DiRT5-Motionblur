@@ -294,7 +294,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
             thin=max(thin,smoothstep(0.09,0.55,depthGap)*agreement*smoothstep(0.40,0.85,aligned));
         }
     }
-    thin*= (1.0-smoothstep(0.0,0.25,spin.confidence))*(1.0-bodyProtection);
+    thin*= (1.0-smoothstep(0.0,0.25,spin.confidence))*(1.0-(DisableLegacyGuards==0u?bodyProtection:0.0));
     [loop] for(int i=0;i<n;++i) {
         const float t=(float(i)+0.5+jitter)/float(n)-0.5;
         // Smooth shutter tails; keep the original uniform shutter at rejection=0.
