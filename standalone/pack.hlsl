@@ -158,12 +158,13 @@ float3 Disperse(float2 uv, float3 c, float pointMix=0.0, float protection=0.0) {
     dir=dir/max(length(dir),.001)/sizePx;
     float caPx=float(ChromaticAberration&255u)*.0125;
     float blurPx=float((ChromaticAberration>>8)&255u)*.1;
-    float2 off=dir*(max(caPx,blurPx)*k);
+    float2 off=dir*(caPx*k);
     float3 a=CleanHistory.SampleLevel(LinearClamp,saturate(uv+off),0).rgb;
     float3 b=CleanHistory.SampleLevel(LinearClamp,saturate(uv-off),0).rgb;
-    float3 soft=lerp(c,(a+b)*.5,.5*k*saturate(blurPx));
+    float3 soft=c;float2 lensD=.70710678*blurPx*k/sizePx;
+    if(blurPx>0)soft=lerp(c,.25*(CleanHistory.SampleLevel(LinearClamp,saturate(uv+(lensD)),0).rgb+CleanHistory.SampleLevel(LinearClamp,saturate(uv+(-lensD)),0).rgb+CleanHistory.SampleLevel(LinearClamp,saturate(uv+(float2(lensD.x,-lensD.y))),0).rgb+CleanHistory.SampleLevel(LinearClamp,saturate(uv+(float2(-lensD.x,lensD.y))),0).rgb),.7*k);
     float3 shift=float3(a.r-b.r,0,b.b-a.b)*.5;
-    return max(0.0,soft+clamp(shift,-.18*max(c,.01),.18*max(c,.01))*k*caPx/max(.001,max(caPx,blurPx)));
+    return max(0.0,soft+clamp(shift,-.18*max(c,.01),.18*max(c,.01))*k*saturate(caPx*100));
 }
 float3 DirtGrade(float3 c,float2 uv){
  uint g=RejectionPercent>>8, h=ChromaticAberration>>16;

@@ -267,7 +267,7 @@ void DrawSettings(effect_runtime*) {
     slider("Highlight rolloff","D5Grade4",dirtGrade[4],0,31,"%d");
     slider("Atmospheric haze","D5Grade5",dirtGrade[5],0,31,"%d");
     slider("Vignette","D5Grade6",dirtGrade[6],0,31,"%d");
-    slider("Radial blur (tenths of a pixel)","RadialBlurTenths",radial_blur_px,0,40,"%d");
+    slider("Peripheral defocus (tenths of a pixel)","RadialBlurTenths",radial_blur_px,0,40,"%d");
     slider("Chromatic aberration","ChromaticAberration",chromatic_aberration,0,100,"%d%%");
     slider("Motion blur intensity","Intensity",motion_blur_intensity,0,400,"%d%%");
     slider("Maximum blur length (multiplier)","Length",motion_blur_length,25,400,"%d%%");
