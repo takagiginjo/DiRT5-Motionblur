@@ -149,21 +149,21 @@ float LightContrast(float3 a,float3 b) {
     return smoothstep(0.45,0.90,max(relative,chroma*0.8));
 }
 float3 Disperse(float2 uv, float3 c, float pointMix=0.0, float protection=0.0) {
-    if (ChromaticAberration == 0u) return c;
-    float2 r = uv - 0.5;
-    float2 o = r * dot(r,r) * (0.006 * float(ChromaticAberration) / 100.0);
-    // Keep CA within the same protected shutter tap and sampling mode.
-    o *= 1.0 - saturate(protection);
-    uint w,h; CleanHistory.GetDimensions(w,h);
-    float2 ru=saturate(uv+o), bu=saturate(uv-o);
-    int2 hi=int2(w,h)-1;
-    float rlin=CleanHistory.SampleLevel(LinearClamp,ru,0.0).r;
-    float blin=CleanHistory.SampleLevel(LinearClamp,bu,0.0).b;
-    float rpt=CleanHistory.Load(int3(clamp(int2(ru*float2(w,h)),int2(0,0),hi),0)).r;
-    float bpt=CleanHistory.Load(int3(clamp(int2(bu*float2(w,h)),int2(0,0),hi),0)).b;
-    float2 dispersed=lerp(float2(rlin,blin),float2(rpt,bpt),pointMix);
-    c.rb=lerp(dispersed,c.rb,saturate(protection));
-    return c;
+    if(ChromaticAberration==0u)return c;
+    float2 sizePx=float2(HistoryWidth,HistoryHeight);
+    float2 r=uv-0.5;
+    float k=smoothstep(.30,.70,length(r))*(1-saturate(protection))*(1-saturate(pointMix));
+    if(k<=0)return c;
+    float2 dir=r*sizePx;
+    dir=dir/max(length(dir),.001)/sizePx;
+    float caPx=float(ChromaticAberration&255u)*.0125;
+    float blurPx=float(ChromaticAberration>>8)*.1;
+    float2 off=dir*(max(caPx,blurPx)*k);
+    float3 a=CleanHistory.SampleLevel(LinearClamp,saturate(uv+off),0).rgb;
+    float3 b=CleanHistory.SampleLevel(LinearClamp,saturate(uv-off),0).rgb;
+    float3 soft=lerp(c,(a+b)*.5,.5*k*saturate(blurPx));
+    float3 shift=float3(a.r-b.r,0,b.b-a.b)*.5;
+    return max(0.0,soft+clamp(shift,-.18*max(c,.01),.18*max(c,.01))*k*caPx/max(.001,max(caPx,blurPx)));
 }
 float VectorNoise(uint2 p) {
     return frac(52.9829189 * frac(dot(float2(p),float2(0.06711056,0.00583715))));
