@@ -149,7 +149,7 @@ float LightContrast(float3 a,float3 b) {
     return smoothstep(0.45,0.90,max(relative,chroma*0.8));
 }
 float3 Disperse(float2 uv, float3 c, float pointMix=0.0, float protection=0.0) {
-    if(ChromaticAberration==0u)return c;
+    if((ChromaticAberration&65535u)==0u)return c;
     float2 sizePx=float2(HistoryWidth,HistoryHeight);
     float2 r=uv-0.5;
     float k=smoothstep(.30,.70,length(r))*(1-saturate(protection))*(1-saturate(pointMix));
@@ -157,13 +157,30 @@ float3 Disperse(float2 uv, float3 c, float pointMix=0.0, float protection=0.0) {
     float2 dir=r*sizePx;
     dir=dir/max(length(dir),.001)/sizePx;
     float caPx=float(ChromaticAberration&255u)*.0125;
-    float blurPx=float(ChromaticAberration>>8)*.1;
+    float blurPx=float((ChromaticAberration>>8)&255u)*.1;
     float2 off=dir*(max(caPx,blurPx)*k);
     float3 a=CleanHistory.SampleLevel(LinearClamp,saturate(uv+off),0).rgb;
     float3 b=CleanHistory.SampleLevel(LinearClamp,saturate(uv-off),0).rgb;
     float3 soft=lerp(c,(a+b)*.5,.5*k*saturate(blurPx));
     float3 shift=float3(a.r-b.r,0,b.b-a.b)*.5;
     return max(0.0,soft+clamp(shift,-.18*max(c,.01),.18*max(c,.01))*k*caPx/max(.001,max(caPx,blurPx)));
+}
+float3 DirtGrade(float3 c,float2 uv){
+ uint g=RejectionPercent>>8, h=ChromaticAberration>>16;
+ if(g==0x514514u && h==0u)return c;
+ float4 f=float4(g&63u,(g>>6)&63u,(g>>12)&63u,g>>18)-20.0;
+ c=max(c,0.0)*exp2(f.x*.1);
+ c*=float3(1+f.w*.009,1,1-f.w*.009);
+ float y=dot(c,float3(.2126,.7152,.0722));
+ c=max(lerp(y.xxx,c,1+f.z*.025),0.0);
+ c*=pow(clamp(y/.18,.01,16.0),f.y*.012);
+ float peak=max(c.x,max(c.y,c.z));
+ float excess=max(0.0,peak-.65);
+ c*=1.0/(1.0+float(h&31u)*.022*excess);
+ float haze=float((h>>5)&31u)*.006*(1-smoothstep(.25,.95,uv.y));
+ c=lerp(c,float3(.47,.56,.68),haze);
+ float2 r=uv-.5;
+ return clamp(c*(1-float((h>>10)&31u)*.018*smoothstep(.08,.50,dot(r,r))),0,65000);
 }
 float VectorNoise(uint2 p) {
     return frac(52.9829189 * frac(dot(float2(p),float2(0.06711056,0.00583715))));
@@ -204,7 +221,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
     const float2 linearDelta=delta;
     if(wheel) delta=lerp(linearDelta,SpinUV(current,ndc,spin,angle),spin.confidence);
     float span=length(delta*float2(historySize));
-    if(!all(isfinite(delta))||!isfinite(span)||span<1.0){HistoryColor[target]=Disperse(uv,center);return;}
+    if(!all(isfinite(delta))||!isfinite(span)||span<1.0){HistoryColor[target]=DirtGrade(Disperse(uv,center),uv);return;}
     const float cap=0.035*float(HistoryHeight)*clamp(BlurLength,0.25,4.0);
     const float limit=lerp(cap,min(cap,0.008*float(HistoryHeight)),spin.confidence);
     const float spanScale=min(1.0,limit/max(span,1e-6));
@@ -213,7 +230,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
     const float jitter=VectorNoise(thread.xy)-0.5;
     const float centerDepth=DistanceAt(rp);
     float3 sum=0.0;float total=0.0;float nominal=0.0;
-    const float userRejection=saturate(float(RejectionPercent)/100.0);
+    const float userRejection=saturate(float(RejectionPercent&255u)/100.0);
     // Wheel-specific protection is separate from the scenery shutter.
     // A continuous confidence transition avoids a hard wheel/scenery seam.
     const float wheelProtection=smoothstep(0.10,0.65,spin.confidence);
@@ -427,5 +444,5 @@ void main(uint3 thread : SV_DispatchThreadID) {
     const float coverageThreshold=lerp(0.12,lerp(0.15,0.30,wheelRejection),vehicleProtection);
     const float coverage=saturate(total/max(2.0,nominal*max(coverageThreshold,0.65*max(centerLight,uncertainSurface))));
     // Both branches already contain CA; never add sharp-scene RGB after blur.
-    HistoryColor[target]=clamp(lerp(dispersedCenter,filtered,coverage),0.0,65000.0);
+    HistoryColor[target]=DirtGrade(clamp(lerp(dispersedCenter,filtered,coverage),0.0,65000.0),uv);
 }

@@ -206,6 +206,7 @@ std::atomic_int motion_blur_intensity{150};
 std::atomic_int motion_blur_length{100};
 std::atomic_int motion_blur_quality{0};
 std::atomic_int chromatic_aberration{0}, radial_blur_px{0};
+std::atomic_int dirtGrade[7]{};
 std::atomic_int motion_blur_rejection{50};
 std::atomic_int legacy_vehicle_guards{1};
 
@@ -225,6 +226,13 @@ void LoadSettings() {
     load("Intensity",motion_blur_intensity,0,400);
     load("Length",motion_blur_length,25,400);
     load("Quality",motion_blur_quality,0,1);
+    load("D5Grade0",dirtGrade[0],-20,20);
+    load("D5Grade1",dirtGrade[1],-20,20);
+    load("D5Grade2",dirtGrade[2],-20,20);
+    load("D5Grade3",dirtGrade[3],-20,20);
+    load("D5Grade4",dirtGrade[4],0,31);
+    load("D5Grade5",dirtGrade[5],0,31);
+    load("D5Grade6",dirtGrade[6],0,31);
     load("RadialBlurTenths",radial_blur_px,0,40);
     load("ChromaticAberration",chromatic_aberration,0,100);
     load("Rejection",motion_blur_rejection,0,100);
@@ -252,6 +260,13 @@ void DrawSettings(effect_runtime*) {
             value.store(v);reshade::set_config_value(nullptr,kSettingsSection,key,v);
         }
     };
+    slider("Exposure EV x10","D5Grade0",dirtGrade[0],-20,20,"%d");
+    slider("Contrast trim","D5Grade1",dirtGrade[1],-20,20,"%d");
+    slider("Saturation trim","D5Grade2",dirtGrade[2],-20,20,"%d");
+    slider("Temperature trim","D5Grade3",dirtGrade[3],-20,20,"%d");
+    slider("Highlight rolloff","D5Grade4",dirtGrade[4],0,31,"%d");
+    slider("Atmospheric haze","D5Grade5",dirtGrade[5],0,31,"%d");
+    slider("Vignette","D5Grade6",dirtGrade[6],0,31,"%d");
     slider("Radial blur (tenths of a pixel)","RadialBlurTenths",radial_blur_px,0,40,"%d");
     slider("Chromatic aberration","ChromaticAberration",chromatic_aberration,0,100,"%d%%");
     slider("Motion blur intensity","Intensity",motion_blur_intensity,0,400,"%d%%");
@@ -758,7 +773,7 @@ void STDMETHODCALLTYPE ExecuteHook(ID3D12CommandQueue* queue, UINT count, ID3D12
             if(scale>0.0f || trace.renderer->CompanionAvailable()) {
                 submitted=trace.renderer->Run(queue,original_execute,ready.frame,ready.render,ready.history,
                     entry.history_post_state,count,lists,ready.instances_readable && serial == ready.submission_serial + 1,scale,float(motion_blur_length.load())/100.0f,
-                    motion_blur_quality.load()?16u:8u,static_cast<UINT>(motion_blur_rejection.load()),(static_cast<UINT>(chromatic_aberration.load()) | (static_cast<UINT>(radial_blur_px.load())<<8)),legacy_vehicle_guards.load()?0u:1u,ready.jitter_x,ready.jitter_y,reset);
+                    motion_blur_quality.load()?16u:8u,(static_cast<UINT>(motion_blur_rejection.load()) | (static_cast<UINT>(dirtGrade[0].load()+20)<<8) | (static_cast<UINT>(dirtGrade[1].load()+20)<<14) | (static_cast<UINT>(dirtGrade[2].load()+20)<<20) | (static_cast<UINT>(dirtGrade[3].load()+20)<<26)),(static_cast<UINT>(chromatic_aberration.load()) | (static_cast<UINT>(radial_blur_px.load())<<8) | (static_cast<UINT>(dirtGrade[4].load())<<16) | (static_cast<UINT>(dirtGrade[5].load())<<21) | (static_cast<UINT>(dirtGrade[6].load())<<26)),legacy_vehicle_guards.load()?0u:1u,ready.jitter_x,ready.jitter_y,reset);
                 if(!submitted && scale>0.0f) failure="standalone renderer or evaluation slot unavailable";
                 else if(submitted) {
                     ++trace.evaluated;
