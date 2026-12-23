@@ -166,9 +166,32 @@ float3 Disperse(float2 uv, float3 c, float pointMix=0.0, float protection=0.0) {
     float3 shift=float3(a.r-b.r,0,b.b-a.b)*.5;
     return max(0.0,soft+clamp(shift,-.18*max(c,.01),.18*max(c,.01))*k*saturate(caPx*100));
 }
+float3 MountainMorningInspired(float3 c) {
+  c=saturate(c);
+  float y=dot(c,float3(.2126,.7152,.0722));
+  float shaped=saturate(y+.14*(y-.5)*4*y*(1-y));
+  float3 g=c*(shaped/max(y,.0001));
+  g*=lerp(float3(.91,.97,1.045),float3(1.035,1.015,.965),smoothstep(.2,.78,y));
+  float l=dot(g,float3(.2126,.7152,.0722));
+  float green=smoothstep(.015,.25,c.g-max(c.r,c.b));
+  return saturate(lerp(l.xxx,g,.91-.13*green));
+}
 float3 DirtGrade(float3 c,float2 uv){
  uint g=RejectionPercent>>8, h=ChromaticAberration>>16;
- if(g==0x514514u && h==0u)return c;
+ uint opts=DisableLegacyGuards>>1;
+ float mountain=float(opts&127u)*.01,rivals=float((opts>>7)&127u)*.01;
+ float bloomAmt=float((opts>>14)&255u)*.01;
+ if(bloomAmt>0){
+ float thresholdD=float((opts>>22)&63u)*.025;
+ float radiusD=1+float((opts>>28)&7u);
+ float3 glowD=0;
+ [unroll]for(int j=0;j<8;j++){float angleD=j*.78539816;
+ float3 tapD=CleanHistory.SampleLevel(LinearClamp,saturate(uv+float2(cos(angleD),sin(angleD))*radiusD/float2(HistoryWidth,HistoryHeight)),0);
+ float lumD=dot(tapD,float3(.2126,.7152,.0722));glowD+=tapD*saturate((lumD-thresholdD)/max(.001,lumD));}
+ c+=glowD*(bloomAmt*.125);}
+ if(mountain>0)c=lerp(c,MountainMorningInspired(c)+max(c-1,0),mountain);
+ if(rivals>0){float yr=dot(c,float3(.2126,.7152,.0722));float3 rcol=max(0,(lerp(yr.xxx,c,.83)-.4)*1.13+.4)*lerp(float3(.76,.98,1.16),float3(1.12,1.03,.87),smoothstep(.15,.85,yr));c=lerp(c,rcol,rivals);}
+ if(g==0x514514u && h==0u)return clamp(c,0,65000);
  float4 f=float4(g&63u,(g>>6)&63u,(g>>12)&63u,g>>18)-20.0;
  c=max(c,0.0)*exp2(f.x*.1);
  c*=float3(1+f.w*.009,1,1-f.w*.009);
@@ -239,7 +262,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
     if(inverseZ<0.0 && isfinite(inverseZ) && abs(tagged.w)>=2.0)
         bodyConfidence=VehicleConfidence(tagged.w,CameraOrigin.xyz+ViewOffset(renderUV,inverseZ),tagged.xyz);
     const float bodyProtection=smoothstep(0.15,0.65,bodyConfidence);
-    const float vehicleProtection=DisableLegacyGuards==0u?max(wheelProtection,bodyProtection):0.0;
+    const float vehicleProtection=(DisableLegacyGuards&1u)==0u?max(wheelProtection,bodyProtection):0.0;
     const float sceneryRejection=userRejection*0.35;
     const float wheelRejection=max(0.75,userRejection);
     const float rejection=lerp(sceneryRejection,wheelRejection,vehicleProtection);
@@ -247,7 +270,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
     // Do not promote the background center to a vehicle: only restrict
     // cross-surface taps, never shorten its exposure or change its filter.
     float edgeProtection=vehicleProtection;
-    if(DisableLegacyGuards==0u && vehicleProtection<0.95){
+    if((DisableLegacyGuards&1u)==0u && vehicleProtection<0.95){
         const int2 hi=int2(renderSize)-1;
         [unroll] for(int j=0;j<4;++j){
             int2 off=j==0?int2(1,0):j==1?int2(-1,0):j==2?int2(0,1):int2(0,-1);
@@ -260,7 +283,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
     // Recover uncertain vehicle pixels near a confirmed rigid body. This is
     // deliberately local and depth-compatible, not a full-screen bright mask.
     float adjacentBody=0.0;
-    if(DisableLegacyGuards==0u && vehicleProtection<0.85 && spin.confidence<0.25 && centerDepth<25.0){
+    if((DisableLegacyGuards&1u)==0u && vehicleProtection<0.85 && spin.confidence<0.25 && centerDepth<25.0){
         const int2 hi=int2(renderSize)-1;
         [unroll] for(int j=0;j<8;++j){
             int2 off=int2((j%3)-1,(j/3)-1);
@@ -312,7 +335,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
             thin=max(thin,smoothstep(0.09,0.55,depthGap)*agreement*smoothstep(0.40,0.85,aligned));
         }
     }
-    thin*= (1.0-smoothstep(0.0,0.25,spin.confidence))*(1.0-(DisableLegacyGuards==0u?bodyProtection:0.0));
+    thin*= (1.0-smoothstep(0.0,0.25,spin.confidence))*(1.0-((DisableLegacyGuards&1u)==0u?bodyProtection:0.0));
     [loop] for(int i=0;i<n;++i) {
         const float t=(float(i)+0.5+jitter)/float(n)-0.5;
         // Smooth shutter tails; keep the original uniform shutter at rejection=0.
@@ -325,7 +348,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
         float vehicleBoundary=0.0;
         const int2 tapPixel=min(int2(tap*float2(renderSize)),int2(renderSize)-1);
         const float4 tapTag=TaggedMotion.Load(int3(tapPixel+int2(RenderOrigin),0));
-        if(DisableLegacyGuards==0u && tapTag.w!=tagged.w){
+        if((DisableLegacyGuards&1u)==0u && tapTag.w!=tagged.w){
             const float tapVehicle=TapVehicle(tapPixel,renderSize,tapTag);
             // Strong protection in BOTH directions. Preserve same-instance
             // motion; a different moving vehicle is also a separate surface.
@@ -336,7 +359,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
         // when the nearest render pixel is scenery. Only inspect nearby
         // tags on potentially mixed footprints.
         float footprintGuard=0.0;
-        if(DisableLegacyGuards==0u && vehicleBoundary<0.95){
+        if((DisableLegacyGuards&1u)==0u && vehicleBoundary<0.95){
             int2 lo=int2(floor(tap*float2(renderSize)-0.5));
             int2 hi=int2(renderSize)-1;
             [unroll] for(int k=0;k<4;++k){
