@@ -1,15 +1,40 @@
 # DiRT 5 Enhanced
 
-### [DiRT 5 — adaptive vector motion blur](https://github.com/takagiginjo/DiRT5-Motionblur/tree/experiment/adaptive-vmb2-dirt5)
-Camera and per-object blur use motion vectors to distinguish the car from passing scenery. Check the wheels, bodywork and grass during a replay to spot unwanted trails.
+## Introduction
 
-The [DLSS companion](https://github.com/takagiginjo/DiRT5-Motionblur/tree/experiment/dlss-companion) handles optional NVIDIA upscaling or native-resolution DLAA separately from blur. Use matched versions rather than mixing experimental binaries.
+PC camera and per-object motion blur alongside an optional independent DLSS/DLAA companion.
 
-## Finding a build
+| Supported game | Graphics enhancements |
+| --- | --- |
+| [DiRT 5](https://github.com/takagiginjo/DiRT5-Motionblur/tree/experiment/adaptive-vmb2-dirt5) | Adaptive VMB, wheel and vehicle-boundary protection, native CAS bypass, lens experiments and optional DLSS/DLAA. |
 
-Open [GitHub Actions](https://github.com/takagiginjo/DiRT5-Motionblur/actions) and match the branch and game to a successful run. Download its artifact if available. Experimental features vary by revision.
+Features vary by branch and build; successful compilation does not imply in-game validation. Experimental effects may need adjustment or fallback to native rendering.
+
+## How to install
+
+1. Back up your existing mod files and configuration. Close the game.
+2. Download the package for your exact game and branch from [Releases](../../releases) or a successful [Actions build](../../actions). Extract the archive; do not install probe/debug artifacts.
+3. Install [ReShade 6.8 with full add-on support](https://github.com/crosire/reshade/releases/tag/v6.8.0), where the selected package requires it. Only use add-ons where permitted (offline/single-player recommended).
+4. Follow the game's package instructions for the exact directory. Remove previous versions of the same addon; preserve any required companion folders and DLLs. Only install the game-specific binary.
+5. Launch and open the ReShade overlay (Home by default). Verify that the mod's panel appears before enabling effects.
+
+An RTX GPU and a compatible separately obtained NVIDIA runtime are required for DLSS/DLAA, where offered; they are not requirements for standalone effects unless the selected build specifically says so.
+
+Use the matching `Dirt5MotionBlur.addon64` beside the executable; remove `Dirt5DLSS.addon64`. For optional temporal reconstruction, install the matching `Dirt5DLSSCompanion.addon64` and separately supplied NVIDIA runtime. Standalone blur works with stock TAA. See historical notes for exact companion requirements.
+
+## Menus and sliders
+
+Motion blur: shutter, intensity, blur length, depth rejection and sample quality depending on build. Companion: DLAA at equal render/output dimensions, DLSS at supported reduced internal resolutions, model preset and sharpening. Start with neutral lens settings and the lower sample preset where offered.
+
+## Acknowledgements
+
+Special thanks to **RokkuDayo** for the original DiRT 5 DLSS/motion blur project, and to RenoDX, MinHook, NVIDIA DLSS SDK and Driveclub Recomp contributors.
+
+Thanks to [crosire and the ReShade contributors](https://github.com/crosire/reshade) and the maintainers of the underlying SDKs. Custom rendering and testing by the Enhanced project, with AI-assisted development. All upstream credits and license notices remain applicable. Unofficial community mods.
 
 ---
+
+## Previous build notes
 
 # DiRT 5 — Vector Motion Blur + DLSS
 
