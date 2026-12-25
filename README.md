@@ -1,3 +1,16 @@
+# DiRT 5 Enhanced
+
+### [DiRT 5 — adaptive vector motion blur](https://github.com/takagiginjo/DiRT5-Motionblur/tree/experiment/adaptive-vmb2-dirt5)
+Camera and per-object blur use motion vectors to distinguish the car from passing scenery. Check the wheels, bodywork and grass during a replay to spot unwanted trails.
+
+The [DLSS companion](https://github.com/takagiginjo/DiRT5-Motionblur/tree/experiment/dlss-companion) handles optional NVIDIA upscaling or native-resolution DLAA separately from blur. Use matched versions rather than mixing experimental binaries.
+
+## Finding a build
+
+Open [GitHub Actions](https://github.com/takagiginjo/DiRT5-Motionblur/actions) and match the branch and game to a successful run. Download its artifact if available. Experimental features vary by revision.
+
+---
+
 # DiRT 5 — Vector Motion Blur + DLSS
 
 Modern camera and per-object motion blur, with optional NVIDIA DLSS Super Resolution and DLAA. Two independent ReShade add-ons, one compatible build.
